@@ -1,7 +1,10 @@
-"""Step 4: build app/surface_viewer.html, a self-contained interactive page (first version).
+"""Step 4: build app/surface_viewer.html, a self-contained interactive page (version 2).
 
-Pick an index and a date: 3D implied-vol surface, smiles at 1/7/30/90 days, ATM term structure, and the
-30-day implied vs realized history.  Only fitted SVI parameters and daily summary numbers are embedded
+Pick an index and a date: 3D implied-vol surface, smiles at 1/7/30/90 days, ATM term structure, the
+30-day implied vs realized history shaded by surface regime, the implied-minus-realized heatmap by month
+and tenor (Viz 4), and the excess premium by tenor (final analyses F2).  Regimes and the excess premium
+come from notebooks/final_analyses.ipynb (data/processed/regimes.parquet, premium_by_tenor.parquet); the
+page still builds without them.  Only fitted SVI parameters and daily summary numbers are embedded
 (no raw quotes).  Open the file in a browser; Plotly loads from a CDN.
 """
 
@@ -23,8 +26,28 @@ def r6(x):
     return None if not np.isfinite(x) else float(f"{x:.6g}")
 
 
+TENOR_EDGES = [0, 2.5, 7.5, 14.5, 30.5, 60.5, 200]
+TENOR_LABELS = ["1-2d", "3-7d", "8-14d", "15-30d", "31-60d", "61d+"]
+
+
+def heatmap(samples: pd.DataFrame, root: str) -> dict:
+    """Mean ATM IV minus realized vol to expiry (vol points) by month priced x tenor, as in Viz 4."""
+    s = samples[samples.root == root].copy()
+    s["month"] = pd.to_datetime(s["date"]).dt.to_period("M").astype(str)
+    s["tenor"] = pd.cut(s["days"], TENOR_EDGES, labels=TENOR_LABELS)
+    s["gap"] = (s["atm_iv"] - s["rv_to_expiry"]) * 100
+    g = s.groupby(["tenor", "month"], observed=True)["gap"].mean()
+    months = sorted(s["month"].unique())
+    z = [[r6(g[(t, m)]) if (t, m) in g.index else None for m in months] for t in TENOR_LABELS]
+    return {"months": months, "tenors": TENOR_LABELS, "z": z}
+
+
 def payload() -> dict:
     daily = pd.read_parquet(DATA / "daily.parquet")
+    samples = pd.read_parquet(DATA / "samples.parquet")
+    reg_path, prem_path = DATA / "regimes.parquet", DATA / "premium_by_tenor.parquet"
+    regimes = pd.read_parquet(reg_path) if reg_path.exists() else None
+    prem = pd.read_parquet(prem_path) if prem_path.exists() else None
     out = {}
     for root, name in NAME.items():
         f = pd.read_parquet(DATA / f"svi_{root}.parquet").sort_values(["date", "T"])
@@ -39,7 +62,15 @@ def payload() -> dict:
             "iv30": [r6(v) for v in d["iv30"].reindex(pd.Index(f["date"].unique())).to_numpy(float)],
             "rv30": [r6(v) for v in d["rv30_fwd"].reindex(pd.Index(f["date"].unique())).to_numpy(float)],
             "skew30": [r6(v) for v in d["skew30"].reindex(pd.Index(f["date"].unique())).to_numpy(float)],
+            "heat": heatmap(samples, root),
         }
+        if regimes is not None:
+            rg = regimes[regimes.root == root].set_index("date")["regime_name"]
+            out[name]["regime"] = [rg.get(x) for x in f["date"].unique()]
+        if prem is not None:
+            pr = prem[prem["index"] == name]
+            out[name]["prem"] = {"tenor": pr["tenor"].tolist(), "mid": [r6(-v * 100) for v in pr["excess premium"]],
+                                 "lo": [r6(-v * 100) for v in pr["CI high"]], "hi": [r6(-v * 100) for v in pr["CI low"]]}
     return out
 
 
@@ -69,9 +100,12 @@ footer{max-width:1280px;margin:auto;padding:0 16px 24px;color:var(--muted);font-
 <button id="prev" aria-label="previous day">&#8592;</button><input id="slider" type="range" min="0" value="0" aria-label="date"><button id="next" aria-label="next day">&#8594;</button>
 <span id="dlabel"></span></div>
 <div class="stats" id="stats"></div>
-<div class="grid"><div class="card" id="surf"></div><div class="card" id="smiles"></div><div class="card" id="term"></div><div class="card" id="hist"></div></div>
+<div class="grid"><div class="card" id="surf"></div><div class="card" id="smiles"></div><div class="card" id="term"></div><div class="card" id="hist"></div>
+<div class="card" id="heat"></div><div class="card" id="prem"></div></div>
 <footer>Surface: total variance interpolated linearly in maturity between fitted expiries (7 to 180 days). Smiles drawn only over each expiry's quoted strike range.
-Realized vol = volatility of the index over the following 30 calendar days (blank for the last month).</footer>
+Realized vol = volatility of the index over the following 30 calendar days (blank for the last month).
+Shaded days: "stress" surface regime (inverted term structure; k-means on daily surface shapes). Heatmap: mean ATM implied minus realized vol to expiry, by the month the option was priced.
+Excess premium: implied vol above what a fair forecast would give, after removing the skew of realized variance (95% bootstrap over trade dates).</footer>
 <script>
 const DATA = __DATA__;
 const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
@@ -89,7 +123,8 @@ function draw() {
   const R = DATA[root], date = R.dates[idx], F = R.fits[date];
   $('dlabel').textContent = date;
   const iv30 = R.iv30[idx], rv30 = R.rv30[idx], sk = R.skew30[idx];
-  $('stats').innerHTML = `<span>30-day ATM IV <b>${iv30!=null?(iv30*100).toFixed(1)+'%':'n/a'}</b></span>`+
+  const reg = R.regime ? R.regime[idx] : null;
+  $('stats').innerHTML = (reg ? `<span>surface regime <b>${reg}</b></span>` : '') + `<span>30-day ATM IV <b>${iv30!=null?(iv30*100).toFixed(1)+'%':'n/a'}</b></span>`+
     `<span>realized next 30d <b>${rv30!=null?(rv30*100).toFixed(1)+'%':'n/a'}</b></span>`+
     `<span>30-day skew (95%&minus;105%) <b>${sk!=null?(sk*100).toFixed(1)+' pts':'n/a'}</b></span><span>expiries fitted <b>${F.length}</b></span>`;
   // surface
@@ -121,8 +156,38 @@ function draw() {
   Plotly.react('hist', [
     {x:R.dates, y:R.iv30.map(v=>v==null?null:v*100), mode:'lines', name:'30-day implied', line:{color:css('--s1'),width:2}},
     {x:R.dates, y:R.rv30.map(v=>v==null?null:v*100), mode:'lines', name:'realized, next 30 days', line:{color:css('--ink'),width:1.5}}],
-    layout('Implied vs realized (30 days)', '', 'vol %', {hovermode:'x unified', shapes:[{type:'line', x0:date, x1:date, yref:'paper', y0:0, y1:1,
+    layout('Implied vs realized (30 days)', '', 'vol %', {hovermode:'x unified', shapes:[...stressShapes(R), {type:'line', x0:date, x1:date, yref:'paper', y0:0, y1:1,
       line:{color:css('--grey'),width:1,dash:'dot'}}]}), cfg);
+  // premium heatmap (Viz 4)
+  const H = R.heat, mon = H.months.indexOf(date.slice(0,7));
+  Plotly.react('heat', [{type:'heatmap', x:H.months, y:H.tenors, z:H.z, zmid:0, zmin:-8, zmax:8,
+    colorscale:[[0,'#e34948'],[0.5,css('--panel')],[1,css('--s1')]], colorbar:{title:{text:'pts'},thickness:10},
+    hovertemplate:'priced %{x}, %{y}<br>implied - realized %{z:.1f} vol pts<extra></extra>'}],
+    layout('Implied minus realized, by month priced and tenor', 'month priced', 'days to expiry',
+      {xaxis:{title:'month priced', type:'category', gridcolor:css('--line')}, yaxis:{title:'days to expiry', type:'category', gridcolor:css('--line')},
+       shapes: mon < 0 ? [] : [{type:'rect', x0:mon-0.5, x1:mon+0.5, y0:-0.5, y1:H.tenors.length-0.5, line:{color:css('--ink'),width:1.5}}]}), cfg);
+  // excess premium by tenor (F2)
+  if (R.prem) {
+    const P = R.prem;
+    Plotly.react('prem', [{x:P.tenor, y:P.mid, type:'scatter', mode:'markers', marker:{size:10, color:root==='SPX'?css('--s1'):css('--s2')},
+      error_y:{type:'data', symmetric:false, array:P.hi.map((h,i)=>h-P.mid[i]), arrayminus:P.mid.map((m,i)=>m-P.lo[i]), color:css('--muted')},
+      hovertemplate:'%{x}: implied %{y:.1f}% above fair<extra></extra>', name:root}],
+      layout('Excess premium by tenor (net of the fair-pricing effect)', 'days to expiry', 'implied vol above fair, %',
+        {shapes:[{type:'line', xref:'paper', x0:0, x1:1, y0:0, y1:0, line:{color:css('--ink'),width:1}}]}), cfg);
+  } else { $('prem').textContent = 'Run notebooks/final_analyses.ipynb, then rebuild, to add this chart.'; }
+}
+function stressShapes(R) {
+  if (!R.regime) return [];
+  const out = []; let s = null;
+  R.regime.forEach((g,i) => {
+    const on = !!g && g.startsWith('stress');
+    if (on && s === null) s = i;
+    if ((!on || i === R.regime.length-1) && s !== null) {
+      const e = on ? i : i-1;
+      out.push({type:'rect', x0:R.dates[s], x1:R.dates[e], yref:'paper', y0:0, y1:1, fillcolor:'#e34948', opacity:0.16, line:{width:0}, layer:'below'});
+      s = null; }
+  });
+  return out;
 }
 function setRoot(r){ const d = DATA[root].dates[idx]; root = r; const ds = DATA[root].dates;
   $('slider').max = ds.length-1; idx = Math.max(0, ds.indexOf(d)); if (idx<0) idx = ds.length-1; $('slider').value = idx; draw(); }
