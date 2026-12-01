@@ -8,12 +8,21 @@ from pathlib import Path
 
 import nbformat as nbf
 
-ROOT = Path(__file__).resolve().parents[1]
-cells = []
-md = lambda s: cells.append(nbf.v4.new_markdown_cell(s.strip()))
-code = lambda s: cells.append(nbf.v4.new_code_cell(s.strip()))
+Repo_Folder = Path(__file__).resolve().parents[1]
+Cells = []
 
-md(r"""
+
+def Add_Markdown(Text):
+    """Add a text cell to the notebook."""
+    Cells.append(nbf.v4.new_markdown_cell(Text.strip()))
+
+
+def Add_Code(Text):
+    """Add a code cell to the notebook."""
+    Cells.append(nbf.v4.new_code_cell(Text.strip()))
+
+
+Add_Markdown(r"""
 # Reading the Market's Volatility Forecast: final analyses
 
 CS 418 Project · Team UIC Traders · follows `progress_report.ipynb`
@@ -30,57 +39,117 @@ This notebook carries out the plan in Section 8 of the progress report, using on
 | Interactive page v2 | `app/surface_viewer.html` | premium heatmap and clusters added |
 """)
 
-code(r"""
+Add_Code(r'''
 import sys
 from pathlib import Path
-import numpy as np, pandas as pd, matplotlib.pyplot as plt
-from scipy import stats, special
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from scipy import special, stats
 from scipy.optimize import least_squares
 
-ROOT_DIR = Path.cwd().parent if Path.cwd().name == "notebooks" else Path.cwd()
-sys.path.insert(0, str(ROOT_DIR / "src"))
+# find the repo folder
+if Path.cwd().name == "notebooks":
+    Repo_Folder = Path.cwd().parent
+else:
+    Repo_Folder = Path.cwd()
+sys.path.insert(0, str(Repo_Folder / "src"))
 from volsurf import svi
 
-DATA = ROOT_DIR / "data" / "processed"
-FIG = ROOT_DIR / "figures"; FIG.mkdir(exist_ok=True)
-ROOTS = ["SPXW", "NDXP"]
-NAME = {"SPXW": "SPX", "NDXP": "NDX"}
-COLOR = {"SPXW": "#2a78d6", "NDXP": "#eb6834"}
-CAT = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]
-INK, MUTED = "#0b0b0b", "#6b6a66"
+# folders and names
+Data_Folder = Repo_Folder / "data" / "processed"
+Figure_Folder = Repo_Folder / "figures"
+Figure_Folder.mkdir(exist_ok=True)
+Roots = ["SPXW", "NDXP"]
+Short_Name = {"SPXW": "SPX", "NDXP": "NDX"}
+Svi_Columns = ["a", "b", "rho", "m", "s"]
+
+# chart colors and style
+Index_Color = {"SPXW": "#2a78d6", "NDXP": "#eb6834"}
+Palette = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]
+Ink = "#0b0b0b"
+Muted = "#6b6a66"
 plt.rcParams.update({
     "figure.dpi": 110, "savefig.dpi": 160, "font.size": 9.5, "axes.titlesize": 10.5, "axes.titleweight": "bold",
-    "axes.spines.top": False, "axes.spines.right": False, "axes.edgecolor": "#b9b8b3", "axes.labelcolor": INK,
-    "xtick.color": MUTED, "ytick.color": MUTED, "axes.grid": True, "grid.color": "#e6e5e1", "grid.linewidth": 0.8,
+    "axes.spines.top": False, "axes.spines.right": False, "axes.edgecolor": "#b9b8b3", "axes.labelcolor": Ink,
+    "xtick.color": Muted, "ytick.color": Muted, "axes.grid": True, "grid.color": "#e6e5e1", "grid.linewidth": 0.8,
     "lines.linewidth": 2.0, "axes.axisbelow": True, "legend.frameon": False, "date.converter": "concise", "figure.facecolor": "white", "axes.facecolor": "white",
 })
 pd.set_option("display.width", 140, "display.max_columns", 20, "display.precision", 4)
-fits = {r: pd.read_parquet(DATA / f"svi_{r}.parquet") for r in ROOTS}
-daily = pd.read_parquet(DATA / "daily.parquet")
-samples = pd.read_parquet(DATA / "samples.parquet")
-rng = np.random.default_rng(0)
 
-def newey_west_t(x, lags):
-    x = np.asarray(x, float); n = len(x); mu = x.mean(); e = x - mu
-    s = e @ e / n
-    for l in range(1, lags + 1):
-        s += 2 * (1 - l / (lags + 1)) * (e[l:] @ e[:-l]) / n
-    return mu / np.sqrt(s / n)
+# load the tables
+Fits = {}
+for Root in Roots:
+    Fits[Root] = pd.read_parquet(Data_Folder / f"svi_{Root}.parquet")
+Daily = pd.read_parquet(Data_Folder / "daily.parquet")
+Samples = pd.read_parquet(Data_Folder / "samples.parquet")
+Rng = np.random.default_rng(0)   # fixed random seed
 
-def ols_hac(y, X, lags):
-    # OLS coefficients with Newey-West (Bartlett) standard errors
-    X = np.column_stack([np.ones(len(y)), X]); y = np.asarray(y, float)
-    XtX_inv = np.linalg.inv(X.T @ X); b = XtX_inv @ X.T @ y; u = y - X @ b
-    Xu = X * u[:, None]; S = Xu.T @ Xu
-    for l in range(1, lags + 1):
-        G = Xu[l:].T @ Xu[:-l]; S += (1 - l / (lags + 1)) * (G + G.T)
-    se = np.sqrt(np.diag(XtX_inv @ S @ XtX_inv))
-    return b, b / se
-print(f"{len(samples):,} (index, date, expiry) samples; {daily['date'].nunique()} trading days")
-""")
+
+def Newey_West_T(Values, Lags):
+    """t-statistic of the mean, with a Newey-West standard error (for overlapping windows)."""
+    Values = np.asarray(Values, float)
+    Count = len(Values)
+    Mean = Values.mean()
+
+    # distance from the mean
+    Deviations = []
+    for Value in Values:
+        Deviations.append(Value - Mean)
+    Deviations = np.array(Deviations)
+
+    # variance plus lag terms
+    Variance = np.dot(Deviations, Deviations) / Count
+    for Lag in range(1, Lags + 1):
+        Weight = 1 - Lag / (Lags + 1)
+        Variance = Variance + 2 * Weight * np.dot(Deviations[Lag:], Deviations[:-Lag]) / Count
+    return Mean / np.sqrt(Variance / Count)
+
+
+def Ols_Hac(Y, X, Lags):
+    """Least-squares coefficients and their t-statistics, with Newey-West (Bartlett) standard errors."""
+    # add an intercept column
+    X = np.column_stack([np.ones(len(Y)), X])
+    Y = np.asarray(Y, float)
+
+    # ordinary least squares
+    X_T = np.transpose(X)
+    Xtx_Inverse = np.linalg.inv(np.matmul(X_T, X))
+    Coefs = np.matmul(np.matmul(Xtx_Inverse, X_T), Y)
+    Fitted = np.matmul(X, Coefs)
+
+    # each row times its residual
+    Scaled_Rows = []
+    for Row in range(len(Y)):
+        Residual = Y[Row] - Fitted[Row]
+        Scaled_Row = []
+        for Col in range(X.shape[1]):
+            Scaled_Row.append(X[Row][Col] * Residual)
+        Scaled_Rows.append(Scaled_Row)
+    Scaled = np.array(Scaled_Rows)
+
+    # middle of the sandwich
+    Middle = np.matmul(np.transpose(Scaled), Scaled)
+    for Lag in range(1, Lags + 1):
+        Cross = np.matmul(np.transpose(Scaled[Lag:]), Scaled[:-Lag])
+        Weight = 1 - Lag / (Lags + 1)
+        Middle = Middle + Weight * (Cross + np.transpose(Cross))
+
+    # standard errors and t
+    Covariance = np.matmul(np.matmul(Xtx_Inverse, Middle), Xtx_Inverse)
+    T_Stats = []
+    for Position in range(len(Coefs)):
+        Standard_Error = np.sqrt(Covariance[Position][Position])
+        T_Stats.append(Coefs[Position] / Standard_Error)
+    return Coefs, np.array(T_Stats)
+
+
+print(f"{len(Samples):,} (index, date, expiry) samples; {Daily['date'].nunique()} trading days")
+''')
 
 # ---------------- F1
-md(r"""
+Add_Markdown(r"""
 ## F1. Redesigned prediction task: the *size* of the premium
 
 **Why the change.** ML 2/3 in the progress report predicted a yes/no label ("did implied exceed realized?"). The label
@@ -107,115 +176,295 @@ The ranking is scored against two outcomes. Raw $y$ has a mechanical tenor effec
 rank on that effect alone. So we also score against the **excess premium**, $y$ minus the fair-pricing value, which removes it.
 """)
 
-code(r"""
-s = samples[samples["rv_total_var"] > 0].copy()
-s["y"] = 0.5 * np.log(s["rv_total_var"] / s["iv_total_var"])
-s["log_days"] = np.log(s["days"])
-s["log_iv_rv21"] = np.log(s["atm_iv"] / s["rv21"])
-s["rv5_over_rv21"] = s["rv5"] / s["rv21"]
-s["term_slope"] = s["iv30"] - s["iv7"]
-s["skew_norm"] = s["atm_skew"] * np.sqrt(s["T"])
-s["is_ndx"] = (s["root"] == "NDXP").astype(int)
-FEATURES = ["log_days", "atm_iv", "log_iv_rv21", "rv5_over_rv21", "ret5", "ret21", "drawdown21",
-            "term_slope", "skew30", "skew_norm", "pc_oi", "is_ndx"]
-s = s.dropna(subset=FEATURES + ["y"]).reset_index(drop=True)
-s["month"] = pd.to_datetime(s["date"]).dt.to_period("M")
-# trading days to expiry = number of daily returns in the realized window (position difference in each index's trading calendar,
-# so exchange holidays are not counted)
-CAL = {r: {d: i for i, d in enumerate(sorted(daily.loc[daily.root == r, "date"]))} for r in ROOTS}
-s["n_days"] = [CAL[r][e] - CAL[r][d] for r, d, e in zip(s["root"], s["date"], s["expiry"])]
-s["null_y"] = 0.5 * (special.digamma(s["n_days"] / 2) + np.log(2 / s["n_days"]))   # E[y] under fair pricing, see F2
-s["excess"] = s["y"] - s["null_y"]
-print(f"{len(s):,} samples; y mean {s['y'].mean():+.3f}, median {s['y'].median():+.3f}, sd {s['y'].std():.3f}")
-""")
-
-code(r"""
-from sklearn.linear_model import LinearRegression, Ridge, HuberRegressor
-from sklearn.ensemble import RandomForestRegressor
-from sklearn.preprocessing import StandardScaler
-from sklearn.pipeline import make_pipeline
-
-MODELS = {
-    "Baseline: zero (IV unbiased)": None,
-    "Baseline: training mean": "mean",
-    "Baseline: tenor + index (linear)": (lambda: LinearRegression(), ["log_days", "is_ndx"]),
-    "Ridge, all features": (lambda: make_pipeline(StandardScaler(), Ridge(alpha=10)), FEATURES),
-    "Huber, all features": (lambda: make_pipeline(StandardScaler(), HuberRegressor(alpha=1, max_iter=2000)), FEATURES),
-    "Random forest, all features": (lambda: RandomForestRegressor(300, min_samples_leaf=50, max_features=0.5,
-                                                                  random_state=0, n_jobs=1), FEATURES),
-}
-PRED = {k: np.full(len(s), np.nan) for k in MODELS}
-for m in sorted(s["month"].unique()):
-    te = (s["month"] == m).to_numpy()
-    tr = ~te & ((s["expiry"] < m.start_time.date()) | (s["date"] > m.end_time.date())).to_numpy()
-    ytr = s.loc[tr, "y"]
-    for k, spec in MODELS.items():
-        if spec is None:
-            PRED[k][te] = 0.0
-        elif spec == "mean":
-            PRED[k][te] = ytr.mean()
+Add_Code(r'''
+def Is_Ndx_Flags(Root_Column):
+    """1 for NDX rows, 0 for SPX rows."""
+    Flags = []
+    for Root in Root_Column:
+        if Root == "NDXP":
+            Flags.append(1)
         else:
-            make, cols = spec
-            PRED[k][te] = make().fit(s.loc[tr, cols], ytr).predict(s.loc[te, cols])
+            Flags.append(0)
+    return Flags
 
-def xsec_rho(pred, col):
-    # mean over (index, date) of the Spearman correlation between the prediction and `col` across that date's expiries
-    r = []
-    for _, d in s.assign(p=pred).groupby(["root", "date"]):
-        if len(d) >= 5 and d["p"].nunique() > 1:
-            r.append(stats.spearmanr(d["p"], d[col])[0])
-    if not r:
+
+def Trading_Calendar(Root):
+    """{date: position} in one index's sorted list of trading days."""
+    Is_Root = Daily["root"] == Root
+    Dates = sorted(Daily.loc[Is_Root, "date"])
+    Position_Of = {}
+    for Position in range(len(Dates)):
+        Position_Of[Dates[Position]] = Position
+    return Position_Of
+
+
+# keep positive realized variance
+Has_Realized = Samples["rv_total_var"] > 0
+Model_Data = Samples[Has_Realized].copy()
+
+# target: log vol ratio
+Model_Data["y"] = 0.5 * np.log(Model_Data["rv_total_var"] / Model_Data["iv_total_var"])
+
+# feature columns
+Model_Data["log_days"] = np.log(Model_Data["days"])
+Model_Data["log_iv_rv21"] = np.log(Model_Data["atm_iv"] / Model_Data["rv21"])
+Model_Data["rv5_over_rv21"] = Model_Data["rv5"] / Model_Data["rv21"]
+Model_Data["term_slope"] = Model_Data["iv30"] - Model_Data["iv7"]
+Model_Data["skew_norm"] = Model_Data["atm_skew"] * np.sqrt(Model_Data["T"])
+Model_Data["is_ndx"] = Is_Ndx_Flags(Model_Data["root"])
+Features = ["log_days", "atm_iv", "log_iv_rv21", "rv5_over_rv21", "ret5", "ret21", "drawdown21",
+            "term_slope", "skew30", "skew_norm", "pc_oi", "is_ndx"]
+Model_Data = Model_Data.dropna(subset=Features + ["y"]).reset_index(drop=True)
+Model_Data["month"] = pd.to_datetime(Model_Data["date"]).dt.to_period("M")
+
+# trading days to expiry = number of daily returns in the realized window (position difference in each index's
+# trading calendar, so exchange holidays are not counted)
+Calendar = {}
+for Root in Roots:
+    Calendar[Root] = Trading_Calendar(Root)
+Day_Counts = []
+for Root, Trade_Date, Expiry in zip(Model_Data["root"], Model_Data["date"], Model_Data["expiry"]):
+    Day_Counts.append(Calendar[Root][Expiry] - Calendar[Root][Trade_Date])
+Model_Data["n_days"] = Day_Counts
+
+# E[y] under fair pricing, see F2
+Model_Data["null_y"] = 0.5 * (special.digamma(Model_Data["n_days"] / 2) + np.log(2 / Model_Data["n_days"]))
+Model_Data["excess"] = Model_Data["y"] - Model_Data["null_y"]
+print(f"{len(Model_Data):,} samples; y mean {Model_Data['y'].mean():+.3f}, median {Model_Data['y'].median():+.3f}, "
+      f"sd {Model_Data['y'].std():.3f}")
+''')
+
+Add_Code(r'''
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.linear_model import HuberRegressor, LinearRegression, Ridge
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+Model_Names = ["Baseline: zero (IV unbiased)", "Baseline: training mean", "Baseline: tenor + index (linear)",
+               "Ridge, all features", "Huber, all features", "Random forest, all features"]
+Model_Columns = {"Baseline: tenor + index (linear)": ["log_days", "is_ndx"], "Ridge, all features": Features,
+                 "Huber, all features": Features, "Random forest, all features": Features}
+
+
+def Make_Model(Name):
+    """A fresh, untrained model."""
+    if Name == "Baseline: tenor + index (linear)":
+        return LinearRegression()
+    if Name == "Ridge, all features":
+        return make_pipeline(StandardScaler(), Ridge(alpha=10))
+    if Name == "Huber, all features":
+        return make_pipeline(StandardScaler(), HuberRegressor(alpha=1, max_iter=2000))
+    return RandomForestRegressor(300, min_samples_leaf=50, max_features=0.5, random_state=0, n_jobs=1)
+
+
+def Split_For_Month(Month):
+    """Test rows = this month. Train rows = rows whose [trade date, expiry] window does not overlap the month."""
+    First_Day = Month.start_time.date()
+    Last_Day = Month.end_time.date()
+    Is_Test = []
+    Is_Train = []
+    for Row_Month, Trade_Date, Expiry in zip(Model_Data["month"], Model_Data["date"], Model_Data["expiry"]):
+        In_Month = Row_Month == Month
+        Is_Test.append(In_Month)
+        Is_Train.append((not In_Month) and (Expiry < First_Day or Trade_Date > Last_Day))
+    return Is_Test, Is_Train
+
+
+def True_Positions(Flags):
+    """Positions where the flag is True."""
+    Positions = []
+    for Position in range(len(Flags)):
+        if Flags[Position]:
+            Positions.append(Position)
+    return Positions
+
+
+# empty prediction columns
+Predictions = {}
+for Name in Model_Names:
+    Predictions[Name] = np.full(len(Model_Data), np.nan)
+
+# purged leave-one-month-out
+for Month in sorted(Model_Data["month"].unique()):
+    Is_Test, Is_Train = Split_For_Month(Month)
+    Test_Positions = True_Positions(Is_Test)
+    Train_Target = Model_Data.loc[Is_Train, "y"]
+
+    for Name in Model_Names:
+        if Name == "Baseline: zero (IV unbiased)":
+            for Position in Test_Positions:
+                Predictions[Name][Position] = 0.0
+        elif Name == "Baseline: training mean":
+            Train_Mean = Train_Target.mean()
+            for Position in Test_Positions:
+                Predictions[Name][Position] = Train_Mean
+        else:
+            # fit and predict
+            Columns = Model_Columns[Name]
+            Model = Make_Model(Name)
+            Model.fit(Model_Data.loc[Is_Train, Columns], Train_Target)
+            Values = Model.predict(Model_Data.loc[Is_Test, Columns])
+            for J in range(len(Test_Positions)):
+                Predictions[Name][Test_Positions[J]] = Values[J]
+
+
+def Cross_Section_Rank(Prediction, Outcome_Column):
+    """Mean over (index, date) of the Spearman correlation between the prediction and the outcome across that
+    date's expiries, with a 95% bootstrap interval over dates."""
+    With_Prediction = Model_Data.copy()
+    With_Prediction["p"] = Prediction
+
+    # one correlation per date
+    Correlations = []
+    for Key, Group in With_Prediction.groupby(["root", "date"]):
+        if len(Group) >= 5 and Group["p"].nunique() > 1:
+            Correlations.append(stats.spearmanr(Group["p"], Group[Outcome_Column])[0])
+    if len(Correlations) == 0:
         return np.nan, np.nan, np.nan
-    r = np.array(r); boots = r[rng.integers(0, len(r), size=(500, len(r)))].mean(1)
-    return r.mean(), *np.percentile(boots, [2.5, 97.5])
+    Correlations = np.array(Correlations)
 
-y = s["y"].to_numpy(); sst = np.sum((y - y.mean()) ** 2)
-RANK = {"raw y": {}, "excess": {}}
-rows = []
-for k, p in PRED.items():
-    e = p - y
-    RANK["raw y"][k] = xsec_rho(p, "y"); RANK["excess"][k] = xsec_rho(p, "excess")
-    row = {"model": k, "MAE": np.mean(np.abs(e)), "out-of-sample R2": 1 - np.sum(e ** 2) / sst}
-    for lab, res in RANK.items():
-        rho, lo, hi = res[k]
-        row[f"rank corr. vs {lab}"] = rho
-        row[f"95% CI ({lab})"] = "" if np.isnan(rho) else f"[{lo:+.2f}, {hi:+.2f}]"
-    rows.append(row)
-f1 = pd.DataFrame(rows).set_index("model")
-display(f1.round(3))
-""")
+    # resample dates 500 times
+    Draws = Rng.integers(0, len(Correlations), size=(500, len(Correlations)))
+    Boot_Means = []
+    for Draw in Draws:
+        Picked = []
+        for Position in Draw:
+            Picked.append(Correlations[Position])
+        Boot_Means.append(np.mean(Picked))
+    Low, High = np.percentile(Boot_Means, [2.5, 97.5])
+    return Correlations.mean(), Low, High
 
-code(r"""
+
+# spread of the outcome
+Actual = Model_Data["y"].to_numpy()
+Actual_Mean = Actual.mean()
+Spread_Squares = []
+for Value in Actual:
+    Spread_Squares.append((Value - Actual_Mean) * (Value - Actual_Mean))
+Total_Sum_Squares = np.sum(Spread_Squares)
+
+# score every model
+Rank_Results = {"raw y": {}, "excess": {}}
+Rows = []
+for Name in Model_Names:
+    Prediction = Predictions[Name]
+    Rank_Results["raw y"][Name] = Cross_Section_Rank(Prediction, "y")
+    Rank_Results["excess"][Name] = Cross_Section_Rank(Prediction, "excess")
+
+    # error measures
+    Absolute_Errors = []
+    Squared_Errors = []
+    for Position in range(len(Actual)):
+        Error = Prediction[Position] - Actual[Position]
+        Absolute_Errors.append(abs(Error))
+        Squared_Errors.append(Error * Error)
+    Row = {"model": Name, "MAE": np.mean(Absolute_Errors), "out-of-sample R2": 1 - np.sum(Squared_Errors) / Total_Sum_Squares}
+
+    # ranking columns
+    for Label in Rank_Results:
+        Rho, Low, High = Rank_Results[Label][Name]
+        Row[f"rank corr. vs {Label}"] = Rho
+        if np.isnan(Rho):
+            Row[f"95% CI ({Label})"] = ""
+        else:
+            Row[f"95% CI ({Label})"] = f"[{Low:+.2f}, {High:+.2f}]"
+    Rows.append(Row)
+
+F1_Table = pd.DataFrame(Rows).set_index("model")
+display(F1_Table.round(3))
+''')
+
+Add_Code(r'''
 # Per-month view: R2 within each test month, relative to that month's own mean (how well the model ranks within the month)
-pm = []
-for m in sorted(s["month"].unique()):
-    te = (s["month"] == m).to_numpy(); yt = y[te]
-    pm.append({"month": str(m), "n": int(te.sum()), "mean y": yt.mean(),
-               **{k.split(",")[0].replace("Baseline: ", ""): 1 - np.sum((PRED[k][te] - yt) ** 2) / np.sum((yt - yt.mean()) ** 2)
-                  for k in ["Baseline: training mean", "Baseline: tenor + index (linear)", "Ridge, all features", "Random forest, all features"]}})
-pd.DataFrame(pm).set_index("month").round(3)
-""")
+Compared_Models = ["Baseline: training mean", "Baseline: tenor + index (linear)", "Ridge, all features", "Random forest, all features"]
 
-code(r"""
-fig, ax = plt.subplots(1, 2, figsize=(12, 3.8))
-order = list(f1.index)
-cols = [MUTED, MUTED, CAT[2], COLOR["SPXW"], COLOR["SPXW"], CAT[6]]
-ax[0].barh(order[::-1], f1["out-of-sample R2"][::-1], color=cols[::-1], height=0.6)
-ax[0].axvline(0, color=INK, lw=0.8); ax[0].set_title("Out-of-sample R² (purged leave-one-month-out)")
-ax[0].set_xlabel("R² (below 0 = worse than the overall mean)")
-ranked = [k for k in order if not np.isnan(RANK["raw y"][k][0])][::-1]
-pos = np.arange(len(ranked))
-for off, lab, c, name in [(0.19, "raw y", "#b9b8b3", "vs raw log(RV/IV)"), (-0.19, "excess", COLOR["SPXW"], "vs excess premium")]:
-    rho, lo, hi = np.array([RANK[lab][k] for k in ranked]).T
-    ax[1].barh(pos + off, rho, xerr=[rho - lo, hi - rho], color=c, height=0.36, label=name, error_kw={"ecolor": INK, "lw": 1})
-ax[1].set_yticks(pos, ranked)
-ax[1].axvline(0, color=INK, lw=0.8); ax[1].set_title("Ranking tenors on each date (Spearman, 95% CI)")
-ax[1].set_xlabel("rank correlation of the prediction with the outcome")
-ax[1].legend(fontsize=8, loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=2)
-plt.tight_layout(); fig.savefig(FIG / "f1_premium_regression.png", bbox_inches="tight"); plt.show()
-""")
 
-md(r"""
+def Short_Model_Name(Name):
+    """'Baseline: tenor + index (linear)' -> 'tenor + index (linear)'; 'Ridge, all features' -> 'Ridge'."""
+    Before_Comma = Name.split(",")[0]
+    return Before_Comma.replace("Baseline: ", "")
+
+
+def R_Squared_Within(Predicted, Month_Actual):
+    """1 - squared error / spread around the month's own mean."""
+    Month_Mean = Month_Actual.mean()
+    Error_Squares = []
+    Spread_Squares = []
+    for Position in range(len(Month_Actual)):
+        Error = Predicted[Position] - Month_Actual[Position]
+        Error_Squares.append(Error * Error)
+        Spread = Month_Actual[Position] - Month_Mean
+        Spread_Squares.append(Spread * Spread)
+    return 1 - np.sum(Error_Squares) / np.sum(Spread_Squares)
+
+
+Month_Rows = []
+for Month in sorted(Model_Data["month"].unique()):
+    # rows in this month
+    In_Month = []
+    for Row_Month in Model_Data["month"]:
+        In_Month.append(Row_Month == Month)
+    Test_Positions = True_Positions(In_Month)
+    Month_Actual = []
+    for Position in Test_Positions:
+        Month_Actual.append(Actual[Position])
+    Month_Actual = np.array(Month_Actual)
+
+    Row = {"month": str(Month), "n": len(Test_Positions), "mean y": Month_Actual.mean()}
+    for Name in Compared_Models:
+        Month_Predicted = []
+        for Position in Test_Positions:
+            Month_Predicted.append(Predictions[Name][Position])
+        Row[Short_Model_Name(Name)] = R_Squared_Within(Month_Predicted, Month_Actual)
+    Month_Rows.append(Row)
+
+pd.DataFrame(Month_Rows).set_index("month").round(3)
+''')
+
+Add_Code(r'''
+Fig, Axes = plt.subplots(1, 2, figsize=(12, 3.8))
+Order = list(F1_Table.index)
+Bar_Colors = [Muted, Muted, Palette[2], Index_Color["SPXW"], Index_Color["SPXW"], Palette[6]]
+
+# left: R squared (first model on top)
+Axes[0].barh(list(reversed(Order)), list(reversed(F1_Table["out-of-sample R2"].tolist())),
+             color=list(reversed(Bar_Colors)), height=0.6)
+Axes[0].axvline(0, color=Ink, lw=0.8)
+Axes[0].set_title("Out-of-sample R² (purged leave-one-month-out)")
+Axes[0].set_xlabel("R² (below 0 = worse than the overall mean)")
+
+# right: models that rank
+Ranked = []
+for Name in Order:
+    if not np.isnan(Rank_Results["raw y"][Name][0]):
+        Ranked.append(Name)
+Ranked = list(reversed(Ranked))
+Positions = np.arange(len(Ranked))
+Bar_Sets = [(0.19, "raw y", "#b9b8b3", "vs raw log(RV/IV)"), (-0.19, "excess", Index_Color["SPXW"], "vs excess premium")]
+for Offset, Label, Color, Legend_Name in Bar_Sets:
+    Bar_Positions = []
+    Rhos = []
+    Left_Errors = []
+    Right_Errors = []
+    for Position in range(len(Ranked)):
+        Rho, Low, High = Rank_Results[Label][Ranked[Position]]
+        Bar_Positions.append(Positions[Position] + Offset)
+        Rhos.append(Rho)
+        Left_Errors.append(Rho - Low)
+        Right_Errors.append(High - Rho)
+    Axes[1].barh(Bar_Positions, Rhos, xerr=[Left_Errors, Right_Errors], color=Color, height=0.36, label=Legend_Name,
+                 error_kw={"ecolor": Ink, "lw": 1})
+Axes[1].set_yticks(Positions, Ranked)
+Axes[1].axvline(0, color=Ink, lw=0.8)
+Axes[1].set_title("Ranking tenors on each date (Spearman, 95% CI)")
+Axes[1].set_xlabel("rank correlation of the prediction with the outcome")
+Axes[1].legend(fontsize=8, loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=2)
+plt.tight_layout()
+Fig.savefig(Figure_Folder / "f1_premium_regression.png", bbox_inches="tight")
+plt.show()
+''')
+
+Add_Markdown(r"""
 **Result.**
 - **No model predicts the size of the premium out of sample.** Every model has negative out-of-sample R². The models that use
   market-state features (ridge, Huber, forest) do *worse* than the simple tenor + index line. This confirms, with a better-posed
@@ -229,7 +478,7 @@ md(r"""
 """)
 
 # ---------------- F2
-md(r"""
+Add_Markdown(r"""
 ## F2. The premium by tenor, net of the fair-pricing effect (H3, as a size)
 
 Viz 5 showed that a fair forecast "overestimates" more than half the time. The same skew biases the **log ratio**: if implied vol is
@@ -250,54 +499,165 @@ intervals are a **moving-block bootstrap over trade dates**: blocks of consecuti
 bucket's median trading days to expiry (capped at 42 days, a quarter of the sample).
 """)
 
-code(r"""
-s["var_ratio"] = s["rv_total_var"] / s["iv_total_var"]
-s["tenor"] = pd.cut(s["days"], [0, 3.5, 8.5, 15.5, 31.5, 61.5, 400], labels=["1-3d", "4-8d", "9-15d", "16-31d", "32-61d", "62d+"])
+Add_Code(r'''
+Model_Data["var_ratio"] = Model_Data["rv_total_var"] / Model_Data["iv_total_var"]
+Model_Data["tenor"] = pd.cut(Model_Data["days"], [0, 3.5, 8.5, 15.5, 31.5, 61.5, 400],
+                             labels=["1-3d", "4-8d", "9-15d", "16-31d", "32-61d", "62d+"])
 
-def block_ci(g, col, root, B=2000):
-    # 95% CI of the bucket mean from a circular moving-block bootstrap over trade dates.
-    # Dates stay on the trading calendar (from the bucket's first to its last pricing date) so that a block is a run of
-    # consecutive days. Block length = median trading days to expiry, capped at 42 days and at half the bucket's span.
-    pos = g["date"].map(CAL[root]).to_numpy(); pos = pos - pos.min(); n = pos.max() + 1
-    num = np.bincount(pos, g[col].to_numpy(), n); den = np.bincount(pos, minlength=n).astype(float)
-    L = int(np.clip(g["n_days"].median(), 1, min(len(CAL[root]) // 4, n // 2)))
-    starts = rng.integers(0, n, size=(B, int(np.ceil(n / L))))
-    idx = (starts[:, :, None] + np.arange(L)).reshape(B, -1)[:, :n] % n
-    return L, *np.percentile(num[idx].sum(1) / den[idx].sum(1), [2.5, 97.5])
 
-rows = []
-for r in ROOTS:
-    for t, g in s[s.root == r].groupby("tenor", observed=True):
-        L, lo, hi = block_ci(g, "excess", r)
-        _, vlo, vhi = block_ci(g, "var_ratio", r)
-        rows.append({"index": NAME[r], "tenor": t, "samples": len(g), "dates": g["date"].nunique(), "block (days)": L, "raw log(RV/IV)": g["y"].mean(),
-                     "fair-pricing value": g["null_y"].mean(), "sd of y": g["y"].std(),
-                     "sd of y if fair": np.sqrt(special.polygamma(1, g["n_days"] / 2).mean() / 4 + g["null_y"].var()),
-                     "excess premium": g["excess"].mean(), "CI low": lo, "CI high": hi,
-                     "implied above fair by (%)": (np.exp(-g["excess"].mean()) - 1) * 100,
-                     "variance ratio": g["var_ratio"].mean(), "VR low": vlo, "VR high": vhi})
-f2 = pd.DataFrame(rows).set_index(["index", "tenor"])
-f2.reset_index().assign(tenor=lambda d: d["tenor"].astype(str)).to_parquet(DATA / "premium_by_tenor.parquet", index=False)   # for the viewer
-display(f2[["samples", "dates", "block (days)", "raw log(RV/IV)", "fair-pricing value", "excess premium", "CI low", "CI high", "implied above fair by (%)"]].round(3))
-display(f2[["sd of y", "sd of y if fair", "variance ratio", "VR low", "VR high"]].round(3))
+def Block_Bootstrap_Interval(Group, Column, Root, Repeats=2000):
+    """95% interval of the bucket mean from a circular moving-block bootstrap over trade dates.
 
-pct = lambda e: (np.exp(-e) - 1) * 100          # log excess -> implied vol above fair, %
-fig, ax = plt.subplots(1, 2, figsize=(12, 3.8))
-for i, r in enumerate(["SPX", "NDX"]):
-    d = f2.loc[r]; x = np.arange(len(d)) + (i - 0.5) * 0.22; c = COLOR["SPXW" if r == "SPX" else "NDXP"]
-    m = pct(d["excess premium"])
-    ax[0].errorbar(x, m, yerr=[m - pct(d["CI high"]), pct(d["CI low"]) - m], fmt="o", ms=7, color=c, lw=1.5, capsize=0, label=r)
-    ax[1].errorbar(x, d["variance ratio"], yerr=[d["variance ratio"] - d["VR low"], d["VR high"] - d["variance ratio"]],
-                   fmt="o", ms=7, color=c, lw=1.5, capsize=0, label=r)
-ax[0].axhline(0, color=INK, lw=0.8); ax[1].axhline(1, color=INK, lw=0.8)
-for a in ax:
-    a.set_xticks(range(len(d)), d.index); a.set_xlabel("days to expiry")
-ax[0].set_ylabel("implied vol above fair (%)"); ax[0].set_title("Excess premium vs the constant-vol null (95% block CI)")
-ax[1].set_ylabel("mean realized / implied variance"); ax[1].set_title("Variance ratio, 1 = fair (95% block CI)"); ax[0].legend()
-plt.tight_layout(); fig.savefig(FIG / "f2_excess_premium.png", bbox_inches="tight"); plt.show()
-""")
+    Dates stay on the trading calendar (from the bucket's first to its last pricing date) so that a block is a run
+    of consecutive days. Block length = median trading days to expiry, capped at 42 days and at half the bucket's span.
+    """
+    # day number of each row
+    Positions = []
+    for Trade_Date in Group["date"]:
+        Positions.append(Calendar[Root][Trade_Date])
+    First = min(Positions)
+    for Position in range(len(Positions)):
+        Positions[Position] = Positions[Position] - First
+    Day_Count = max(Positions) + 1
 
-md(r"""
+    # sum and count per day
+    Sums = []
+    Counts = []
+    for Day in range(Day_Count):
+        Sums.append(0.0)
+        Counts.append(0.0)
+    Values = Group[Column].tolist()
+    for Position in range(len(Positions)):
+        Day = Positions[Position]
+        Sums[Day] = Sums[Day] + Values[Position]
+        Counts[Day] = Counts[Day] + 1.0
+
+    # block length
+    Block = Group["n_days"].median()
+    Cap = min(len(Calendar[Root]) // 4, Day_Count // 2)
+    if Block < 1:
+        Block = 1
+    if Block > Cap:
+        Block = Cap
+    Block = int(Block)
+
+    # random block starts
+    Blocks_Needed = int(np.ceil(Day_Count / Block))
+    Starts = Rng.integers(0, Day_Count, size=(Repeats, Blocks_Needed))
+
+    Ratios = []
+    for Repeat in range(Repeats):
+        # chain blocks of days
+        Picked = []
+        for Start in Starts[Repeat]:
+            for Step in range(Block):
+                Picked.append((Start + Step) % Day_Count)
+        Picked = Picked[:Day_Count]
+
+        # mean of the resample
+        Picked_Sums = []
+        Picked_Counts = []
+        for Day in Picked:
+            Picked_Sums.append(Sums[Day])
+            Picked_Counts.append(Counts[Day])
+        Ratios.append(np.sum(Picked_Sums) / np.sum(Picked_Counts))
+
+    Low, High = np.percentile(Ratios, [2.5, 97.5])
+    return Block, Low, High
+
+
+def Sd_If_Fair(Group):
+    """Spread of y we would expect if implied vol were exactly right."""
+    return np.sqrt(special.polygamma(1, Group["n_days"] / 2).mean() / 4 + Group["null_y"].var())
+
+
+Rows = []
+for Root in Roots:
+    Is_Root = Model_Data["root"] == Root
+    for Tenor, Group in Model_Data[Is_Root].groupby("tenor", observed=True):
+        Block, Low, High = Block_Bootstrap_Interval(Group, "excess", Root)
+        Unused_Block, Vr_Low, Vr_High = Block_Bootstrap_Interval(Group, "var_ratio", Root)
+        Mean_Excess = Group["excess"].mean()
+        Rows.append({"index": Short_Name[Root], "tenor": Tenor, "samples": len(Group), "dates": Group["date"].nunique(),
+                     "block (days)": Block, "raw log(RV/IV)": Group["y"].mean(),
+                     "fair-pricing value": Group["null_y"].mean(), "sd of y": Group["y"].std(),
+                     "sd of y if fair": Sd_If_Fair(Group),
+                     "excess premium": Mean_Excess, "CI low": Low, "CI high": High,
+                     "implied above fair by (%)": (np.exp(-Mean_Excess) - 1) * 100,
+                     "variance ratio": Group["var_ratio"].mean(), "VR low": Vr_Low, "VR high": Vr_High})
+F2_Table = pd.DataFrame(Rows).set_index(["index", "tenor"])
+
+# save for the viewer
+Premium_Table = F2_Table.reset_index()
+Premium_Table["tenor"] = Premium_Table["tenor"].astype(str)
+Premium_Table.to_parquet(Data_Folder / "premium_by_tenor.parquet", index=False)
+display(F2_Table[["samples", "dates", "block (days)", "raw log(RV/IV)", "fair-pricing value", "excess premium", "CI low", "CI high", "implied above fair by (%)"]].round(3))
+display(F2_Table[["sd of y", "sd of y if fair", "variance ratio", "VR low", "VR high"]].round(3))
+
+
+def Percent_Above_Fair(Log_Excess_Values):
+    """Log excess -> implied vol above fair, in %."""
+    Percents = []
+    for Value in Log_Excess_Values:
+        Percents.append((np.exp(-Value) - 1) * 100)
+    return Percents
+
+
+Fig, Axes = plt.subplots(1, 2, figsize=(12, 3.8))
+Index_Names = ["SPX", "NDX"]
+for Number in range(len(Index_Names)):
+    Name = Index_Names[Number]
+    Table = F2_Table.loc[Name]
+
+    # shift dots sideways
+    X_Values = []
+    for Position in range(len(Table)):
+        X_Values.append(Position + (Number - 0.5) * 0.22)
+    if Name == "SPX":
+        Color = Index_Color["SPXW"]
+    else:
+        Color = Index_Color["NDXP"]
+
+    # left: excess premium
+    Middle = Percent_Above_Fair(Table["excess premium"])
+    Upper = Percent_Above_Fair(Table["CI low"])
+    Lower = Percent_Above_Fair(Table["CI high"])
+    Down_Errors = []
+    Up_Errors = []
+    for Position in range(len(Middle)):
+        Down_Errors.append(Middle[Position] - Lower[Position])
+        Up_Errors.append(Upper[Position] - Middle[Position])
+    Axes[0].errorbar(X_Values, Middle, yerr=[Down_Errors, Up_Errors], fmt="o", ms=7, color=Color, lw=1.5, capsize=0, label=Name)
+
+    # right: variance ratio
+    Ratio = Table["variance ratio"].tolist()
+    Ratio_Low = Table["VR low"].tolist()
+    Ratio_High = Table["VR high"].tolist()
+    Down_Errors = []
+    Up_Errors = []
+    for Position in range(len(Ratio)):
+        Down_Errors.append(Ratio[Position] - Ratio_Low[Position])
+        Up_Errors.append(Ratio_High[Position] - Ratio[Position])
+    Axes[1].errorbar(X_Values, Table["variance ratio"], yerr=[Down_Errors, Up_Errors],
+                     fmt="o", ms=7, color=Color, lw=1.5, capsize=0, label=Name)
+
+# axes and labels
+Axes[0].axhline(0, color=Ink, lw=0.8)
+Axes[1].axhline(1, color=Ink, lw=0.8)
+for Ax in Axes:
+    Ax.set_xticks(range(len(Table)), Table.index)
+    Ax.set_xlabel("days to expiry")
+Axes[0].set_ylabel("implied vol above fair (%)")
+Axes[0].set_title("Excess premium vs the constant-vol null (95% block CI)")
+Axes[1].set_ylabel("mean realized / implied variance")
+Axes[1].set_title("Variance ratio, 1 = fair (95% block CI)")
+Axes[0].legend()
+plt.tight_layout()
+Fig.savefig(Figure_Folder / "f2_excess_premium.png", bbox_inches="tight")
+plt.show()
+''')
+
+Add_Markdown(r"""
 **Result.**
 - **1–3-day options are fairly priced:** once the fair-pricing effect is removed, their excess premium is about zero, and the variance
   ratio is about 1 (both intervals cover the fair value).
@@ -317,7 +677,7 @@ md(r"""
 """)
 
 # ---------------- F3
-md(r"""
+Add_Markdown(r"""
 ## F3. What moves the surface? PCA of daily changes
 
 Each day's SVI surface is sampled on a fixed grid: 5 tenors (7, 14, 30, 60, 90 days) × 5 strikes at fixed standardized
@@ -325,46 +685,115 @@ moneyness $x = \ln(K/F)/(0.15\sqrt{T}) \in \{-1.5, -1, -0.5, 0, +0.5\}$ (a fixed
 That gives 25 implied vols per day. We run PCA on the **day-to-day changes** of these 25 numbers, separately for SPX and NDX.
 """)
 
-code(r"""
-TEN = np.array([7, 14, 30, 60, 90]) / 365
-XS = np.array([-1.5, -1.0, -0.5, 0.0, 0.5])
-def surface_vec(g):
-    g = g.sort_values("T"); Ts = g["T"].to_numpy(); P = g[["a", "b", "rho", "m", "s"]].to_numpy(float)
-    if TEN[0] < Ts[0] or TEN[-1] > Ts[-1]:
+Add_Code(r'''
+Grid_Years = [7 / 365, 14 / 365, 30 / 365, 60 / 365, 90 / 365]   # 5 tenors
+Grid_X = [-1.5, -1.0, -0.5, 0.0, 0.5]                          # 5 strikes, in standard deviations
+
+
+def Surface_Vector(Day_Fits):
+    """25 implied vols (5 tenors x 5 strikes) for one day, or None if its expiries do not cover the tenors."""
+    Day_Fits = Day_Fits.sort_values("T")
+    Fitted_Years = Day_Fits["T"].to_numpy()
+    All_Params = Day_Fits[Svi_Columns].to_numpy(float)
+    if Grid_Years[0] < Fitted_Years[0] or Grid_Years[-1] > Fitted_Years[-1]:
         return None
-    out = []
-    for T in TEN:
-        k = XS * 0.15 * np.sqrt(T)
-        W = np.array([svi.w_svi(p, k) for p in P])
-        out.append(np.sqrt(np.maximum([np.interp(T, Ts, W[:, j]) for j in range(len(k))], 1e-12) / T))
-    return np.concatenate(out)
-GRID = {}
-for r in ROOTS:
-    v = {d: surface_vec(g) for d, g in fits[r].groupby("date")}
-    GRID[r] = pd.DataFrame({d: x for d, x in v.items() if x is not None}).T.sort_index()
-    print(f"{NAME[r]}: {len(GRID[r])} daily surfaces on the 5x5 grid")
+
+    Vector = []
+    for Years in Grid_Years:
+        Root_Years = np.sqrt(Years)
+        for X in Grid_X:
+            K = X * 0.15 * Root_Years
+            # variance on each smile
+            Variances = []
+            for Params in All_Params:
+                Variances.append(svi.Svi_Total_Variance(Params, K, Square_By_Multiplying=True))
+            # interpolate in maturity
+            Variance = np.interp(Years, Fitted_Years, Variances)
+            if Variance < 1e-12:
+                Variance = 1e-12
+            Vector.append(np.sqrt(Variance / Years))
+    return Vector
+
+
+# one row per day
+Surface_Grid = {}
+for Root in Roots:
+    Vectors = {}
+    for Trade_Date, Day_Fits in Fits[Root].groupby("date"):
+        Vector = Surface_Vector(Day_Fits)
+        if Vector is not None:
+            Vectors[Trade_Date] = Vector
+    Surface_Grid[Root] = pd.DataFrame.from_dict(Vectors, orient="index").sort_index()
+    print(f"{Short_Name[Root]}: {len(Surface_Grid[Root])} daily surfaces on the 5x5 grid")
 
 from sklearn.decomposition import PCA
-PCS = {}
-fig, ax = plt.subplots(2, 3, figsize=(12, 6.2))
-for i, r in enumerate(ROOTS):
-    pca = PCA(5).fit(GRID[r].diff().dropna() * 100)
-    PCS[r] = pca
-    print(f"{NAME[r]}: variance explained by PC1-5 = {np.round(pca.explained_variance_ratio_ * 100, 1)} %")
-    for j, lab in enumerate(["PC1", "PC2", "PC3"]):
-        c = pca.components_[j].reshape(len(TEN), len(XS))
-        c = c * np.sign(c[:, 3].sum() if j == 0 else (c[0, 3] - c[-1, 3]) if j == 1 else (c[0, 0] - c[0, -1]))
-        a = ax[i, j]
-        for t in range(len(TEN)):
-            a.plot(XS, c[t], color=plt.cm.Blues(0.35 + 0.65 * t / (len(TEN) - 1)), lw=1.8, label=f"{int(TEN[t]*365)}d")
-        a.axhline(0, color=INK, lw=0.6)
-        a.set_title(f"{NAME[r]} {lab}: {pca.explained_variance_ratio_[j]:.1%} of variance")
-        a.set_xlabel("standardized moneyness"); a.set_xticks(XS)
-ax[0, 0].legend(fontsize=7.5, ncol=2)
-plt.tight_layout(); fig.savefig(FIG / "f3_pca.png", bbox_inches="tight"); plt.show()
-""")
 
-md(r"""
+
+def Component_Grid(Component):
+    """25 numbers -> 5 rows (tenors) of 5 numbers (strikes)."""
+    Grid = []
+    for Tenor in range(len(Grid_Years)):
+        Row = []
+        for Strike in range(len(Grid_X)):
+            Row.append(Component[Tenor * len(Grid_X) + Strike])
+        Grid.append(Row)
+    return Grid
+
+
+def Component_Sign(Grid, Number):
+    """+1 or -1, so that each component points the same way for both indexes."""
+    if Number == 0:
+        # level: ATM column sums up
+        Atm_Column = []
+        for Row in Grid:
+            Atm_Column.append(Row[3])
+        Direction = np.sum(Atm_Column)
+    elif Number == 1:
+        # term: short ATM above long
+        Direction = Grid[0][3] - Grid[-1][3]
+    else:
+        # skew: 7-day put wing up
+        Direction = Grid[0][0] - Grid[0][-1]
+    return np.sign(Direction)
+
+
+Pca_Models = {}
+Fig, Axes = plt.subplots(2, 3, figsize=(12, 6.2))
+for Row_Number in range(len(Roots)):
+    Root = Roots[Row_Number]
+    Daily_Changes = Surface_Grid[Root].diff().dropna() * 100
+    Pca = PCA(5).fit(Daily_Changes)
+    Pca_Models[Root] = Pca
+
+    # share of variance
+    Percents = []
+    for Share in Pca.explained_variance_ratio_:
+        Percents.append(Share * 100)
+    print(f"{Short_Name[Root]}: variance explained by PC1-5 = {np.round(np.array(Percents), 1)} %")
+
+    for Number in range(3):
+        Grid = Component_Grid(Pca.components_[Number])
+        Sign = Component_Sign(Grid, Number)
+        Ax = Axes[Row_Number, Number]
+
+        # one line per tenor
+        for Tenor in range(len(Grid_Years)):
+            Flipped = []
+            for Value in Grid[Tenor]:
+                Flipped.append(Value * Sign)
+            Line_Color = plt.cm.Blues(0.35 + 0.65 * Tenor / (len(Grid_Years) - 1))
+            Ax.plot(Grid_X, Flipped, color=Line_Color, lw=1.8, label=f"{int(Grid_Years[Tenor] * 365)}d")
+        Ax.axhline(0, color=Ink, lw=0.6)
+        Ax.set_title(f"{Short_Name[Root]} PC{Number + 1}: {Pca.explained_variance_ratio_[Number]:.1%} of variance")
+        Ax.set_xlabel("standardized moneyness")
+        Ax.set_xticks(Grid_X)
+Axes[0, 0].legend(fontsize=7.5, ncol=2)
+plt.tight_layout()
+Fig.savefig(Figure_Folder / "f3_pca.png", bbox_inches="tight")
+plt.show()
+''')
+
+Add_Markdown(r"""
 **Result.** Three factors explain about 99% of daily surface moves, for both indexes:
 - **PC1, level (~95%):** the whole surface moves up or down together, about 3 times as much at 7 days as at 90 days.
 - **PC2, term structure (~3%):** the short end moves against the long end (the inversion seen in Viz 2).
@@ -375,7 +804,7 @@ most of the information is a single level that is already in the price.
 """)
 
 # ---------------- F4
-md(r"""
+Add_Markdown(r"""
 ## F4. Regimes: clustering whole daily surfaces
 
 The progress report's ML 4 clustered single smiles. Here each **day** is one observation: the 25-point surface from F3, divided by
@@ -387,47 +816,121 @@ $$RV30_{t\to t+30} = a + b\,IV30_t + c\cdot \mathbb 1[\text{regime}_t = \text{st
 with Newey–West standard errors (21 lags), because the 30-day windows overlap.
 """)
 
-code(r"""
+Add_Code(r'''
 from sklearn.cluster import KMeans
 from sklearn.metrics import silhouette_score
-REG = {}
-for r in ROOTS:
-    X = GRID[r].to_numpy(); Xn = X / X[:, 2 * len(XS) + 3][:, None]       # divide by 30d ATM
-    sil = {k: silhouette_score(Xn, KMeans(k, n_init=20, random_state=0).fit_predict(Xn)) for k in range(2, 6)}
-    k = max(sil, key=sil.get)
-    lab = KMeans(k, n_init=20, random_state=0).fit_predict(Xn)
-    d = daily[daily.root == r].set_index("date").loc[GRID[r].index].copy()
-    d["regime"] = lab
+
+Atm_7_Column = 3                     # 7-day ATM point
+Atm_30_Column = 2 * len(Grid_X) + 3  # 30-day ATM point
+Atm_90_Column = 4 * len(Grid_X) + 3  # 90-day ATM point
+
+
+def Divide_By_Atm(Grid_Values):
+    """Divide each day's 25 vols by its 30-day ATM vol, so only the shape is left."""
+    Rows = []
+    for Row in Grid_Values:
+        Atm = Row[Atm_30_Column]
+        New_Row = []
+        for Value in Row:
+            New_Row.append(Value / Atm)
+        Rows.append(New_Row)
+    return np.array(Rows)
+
+
+Regimes = {}
+for Root in Roots:
+    Shapes = Divide_By_Atm(Surface_Grid[Root].to_numpy())
+
+    # silhouette for k = 2..5
+    Silhouette = {}
+    for K in range(2, 6):
+        Cluster_Labels = KMeans(K, n_init=20, random_state=0).fit_predict(Shapes)
+        Silhouette[K] = silhouette_score(Shapes, Cluster_Labels)
+    Best_K = 2
+    for K in Silhouette:
+        if Silhouette[K] > Silhouette[Best_K]:
+            Best_K = K
+    Cluster_Labels = KMeans(Best_K, n_init=20, random_state=0).fit_predict(Shapes)
+
+    # attach to daily table
+    Is_Root = Daily["root"] == Root
+    Root_Days = Daily[Is_Root].set_index("date").loc[Surface_Grid[Root].index].copy()
+    Root_Days["regime"] = Cluster_Labels
+
     # name regimes by 7d-vs-90d slope: the regime with the most inverted term structure is "stress"
-    slope = pd.Series(Xn[:, 3] - Xn[:, 4 * len(XS) + 3]).groupby(lab).mean()
-    names = {c: ("stress (inverted)" if c == slope.idxmax() else "calm (upward)") for c in slope.index}
-    d["regime_name"] = d["regime"].map(names)
-    REG[r] = d
-    print(f"{NAME[r]}: silhouette by k {({kk: round(v, 3) for kk, v in sil.items()})} -> k = {k}")
-    display(d.groupby("regime_name").agg(days=("iv30", "size"), iv30=("iv30", "mean"), skew30=("skew30", "mean"),
-                                         ret21=("ret21", "mean"), rv30_fwd=("rv30_fwd", "mean")).round(3))
-    dd = d.dropna(subset=["rv30_fwd", "iv30"])
-    stress = (dd["regime_name"] == "stress (inverted)").astype(float)
-    b0, t0 = ols_hac(dd["rv30_fwd"], dd[["iv30"]].to_numpy(), 21)
-    b1, t1 = ols_hac(dd["rv30_fwd"], np.column_stack([dd["iv30"], stress]), 21)
-    print(f"   RV30 = {b0[0]:.3f} + {b0[1]:.2f} IV30            (NW t on IV30 {t0[1]:.1f})")
-    print(f"   RV30 = {b1[0]:.3f} + {b1[1]:.2f} IV30 {b1[2]:+.3f} stress  (NW t on stress {t1[2]:.1f}, n = {len(dd)}, about {len(dd)//21} independent windows)")
-""")
+    Slopes = []
+    for Row in Shapes:
+        Slopes.append(Row[Atm_7_Column] - Row[Atm_90_Column])
+    Mean_Slope = pd.Series(Slopes).groupby(Cluster_Labels).mean()
+    Stress_Cluster = Mean_Slope.idxmax()
+    Names = {}
+    for Cluster in Mean_Slope.index:
+        if Cluster == Stress_Cluster:
+            Names[Cluster] = "stress (inverted)"
+        else:
+            Names[Cluster] = "calm (upward)"
+    Root_Days["regime_name"] = Root_Days["regime"].map(Names)
+    Regimes[Root] = Root_Days
 
-code(r"""
-pd.concat([REG[r][["regime_name"]].assign(root=r).reset_index() for r in ROOTS]).to_parquet(DATA / "regimes.parquet", index=False)   # for the viewer
-fig, ax = plt.subplots(1, 2, figsize=(12, 3.6))
-for i, r in enumerate(ROOTS):
-    d = REG[r]; t = pd.to_datetime(d.index)
-    ax[i].plot(t, d["iv30"] * 100, color=MUTED, lw=1.2, zorder=1)
-    for j, (nm, c) in enumerate([("calm (upward)", COLOR["SPXW"]), ("stress (inverted)", CAT[7])]):
-        m = d["regime_name"] == nm
-        ax[i].scatter(t[m], d.loc[m, "iv30"] * 100, s=14, color=c, zorder=2, label=nm)
-    ax[i].set_title(f"{NAME[r]} 30-day IV, coloured by surface-shape regime"); ax[i].set_ylabel("IV30 %"); ax[i].legend(fontsize=8)
-plt.tight_layout(); fig.savefig(FIG / "f4_regimes.png", bbox_inches="tight"); plt.show()
-""")
+    # print and show
+    Rounded = {}
+    for K in Silhouette:
+        Rounded[K] = round(Silhouette[K], 3)
+    print(f"{Short_Name[Root]}: silhouette by k {Rounded} -> k = {Best_K}")
+    Summary = Root_Days.groupby("regime_name").agg(days=("iv30", "size"), iv30=("iv30", "mean"), skew30=("skew30", "mean"),
+                                                   ret21=("ret21", "mean"), rv30_fwd=("rv30_fwd", "mean"))
+    display(Summary.round(3))
 
-md(r"""
+    # does the regime add to IV30?
+    Usable = Root_Days.dropna(subset=["rv30_fwd", "iv30"])
+    Stress_Flag = []
+    for Name in Usable["regime_name"]:
+        if Name == "stress (inverted)":
+            Stress_Flag.append(1.0)
+        else:
+            Stress_Flag.append(0.0)
+    Stress_Flag = np.array(Stress_Flag)
+    Coefs_0, T_Stats_0 = Ols_Hac(Usable["rv30_fwd"], Usable[["iv30"]].to_numpy(), 21)
+    Coefs_1, T_Stats_1 = Ols_Hac(Usable["rv30_fwd"], np.column_stack([Usable["iv30"], Stress_Flag]), 21)
+    Windows = len(Usable) // 21
+    print(f"   RV30 = {Coefs_0[0]:.3f} + {Coefs_0[1]:.2f} IV30            (NW t on IV30 {T_Stats_0[1]:.1f})")
+    print(f"   RV30 = {Coefs_1[0]:.3f} + {Coefs_1[1]:.2f} IV30 {Coefs_1[2]:+.3f} stress  (NW t on stress {T_Stats_1[2]:.1f}, "
+          f"n = {len(Usable)}, about {Windows} independent windows)")
+''')
+
+Add_Code(r'''
+# save for the viewer
+Regime_Tables = []
+for Root in Roots:
+    Table = Regimes[Root][["regime_name"]].copy()
+    Table["root"] = Root
+    Regime_Tables.append(Table.reset_index())
+pd.concat(Regime_Tables).to_parquet(Data_Folder / "regimes.parquet", index=False)
+
+Fig, Axes = plt.subplots(1, 2, figsize=(12, 3.6))
+Regime_Colors = [("calm (upward)", Index_Color["SPXW"]), ("stress (inverted)", Palette[7])]
+for Number in range(len(Roots)):
+    Root = Roots[Number]
+    Root_Days = Regimes[Root]
+    Dates = pd.to_datetime(Root_Days.index)
+    Axes[Number].plot(Dates, Root_Days["iv30"] * 100, color=Muted, lw=1.2, zorder=1)
+
+    # dots per regime
+    for Regime_Name, Color in Regime_Colors:
+        In_Regime = []
+        for Name in Root_Days["regime_name"]:
+            In_Regime.append(Name == Regime_Name)
+        In_Regime = np.array(In_Regime)
+        Axes[Number].scatter(Dates[In_Regime], Root_Days.loc[In_Regime, "iv30"] * 100, s=14, color=Color, zorder=2, label=Regime_Name)
+    Axes[Number].set_title(f"{Short_Name[Root]} 30-day IV, coloured by surface-shape regime")
+    Axes[Number].set_ylabel("IV30 %")
+    Axes[Number].legend(fontsize=8)
+plt.tight_layout()
+Fig.savefig(Figure_Folder / "f4_regimes.png", bbox_inches="tight")
+plt.show()
+''')
+
+Add_Markdown(r"""
 **Result.**
 - **Two regimes per index.** Silhouette picks *k* = 2: a calm regime with an upward-sloping term structure and a stress regime with an
   inverted one, higher IV and steeper skew. Stress days follow flat 21-day returns (about zero, against +3–4% before calm days),
@@ -438,7 +941,7 @@ md(r"""
 """)
 
 # ---------------- F5
-md(r"""
+Add_Markdown(r"""
 ## F5. One surface per day: SSVI against per-expiry SVI
 
 Per-expiry SVI fits each smile well (ML 1) but leaves calendar arbitrage in the wings, because each expiry is fitted alone. **SSVI**
@@ -459,96 +962,280 @@ $\gamma\in[0,1]$, $\eta\in(0,20]$.
 quotes on held-out strikes (ML 1), so errors here are relative to that. Re-running against quotes needs the local quote tables.
 """)
 
-code(r"""
-NK = 15
-def w_ssvi(k, th, rho, eta, gam):
-    phi = eta / (th ** gam * (1 + th) ** (1 - gam))
-    return th / 2 * (1 + rho * phi * k + np.sqrt((phi * k + rho) ** 2 + 1 - rho ** 2))
+Add_Code(r'''
+Points_Per_Smile = 15
 
-def svi_targets(g):
-    K, IV = [], []
-    for p, T, lo, hi in zip(g[["a", "b", "rho", "m", "s"]].to_numpy(float), g["T"], g["k_min"], g["k_max"]):
-        sd = np.sqrt(svi.w_svi(p, 0.0))
-        k = np.linspace(max(lo, -3 * sd), min(hi, 2 * sd), NK)
-        K.append(k); IV.append(svi.iv_svi(p, k, T))
-    return K, IV
 
-def fit_ssvi(T, theta, K, IV):
-    k, iv = np.concatenate(K), np.concatenate(IV)
-    Tt, th = np.repeat(T, NK), np.repeat(theta, NK)
-    res = lambda q: np.sqrt(np.maximum(w_ssvi(k, th, *q), 1e-12) / Tt) - iv
-    best = None
-    for q0 in [(-0.7, 1.0, 0.4), (-0.5, 3.0, 0.3), (-0.9, 0.6, 0.6)]:
-        r = least_squares(res, q0, bounds=([-0.999, 1e-3, 0.0], [0.999, 20.0, 1.0]), loss="soft_l1", f_scale=0.01)
-        best = r if best is None or r.cost < best.cost else best
-    return best.x
+def W_Ssvi(K, Theta, Rho, Eta, Gamma):
+    """SSVI total variance at one log-moneyness k, given the ATM total variance Theta."""
+    Phi = Eta / (Theta ** Gamma * (1 + Theta) ** (1 - Gamma))
+    Inside = Phi * K + Rho
+    return Theta / 2 * (1 + Rho * Phi * K + np.sqrt(Inside * Inside + 1 - Rho ** 2))
 
-rows, params = [], []
-for r in ROOTS:
-    f = fits[r][fits[r]["T"] * 365 >= 2].sort_values(["date", "T"])
-    for d, g in f.groupby("date"):
-        g = g.reset_index(drop=True); T = g["T"].to_numpy()
-        theta = np.maximum.accumulate((g["atm_iv"] ** 2 * g["T"]).to_numpy())
-        K, IV = svi_targets(g)
-        q = fit_ssvi(T, theta, K, IV); params.append({"root": r, "date": d, "rho": q[0], "eta": q[1], "gamma": q[2]})
-        for j in range(len(g)):
-            rows.append({"root": r, "T": T[j], "kind": "in-sample",
-                         "SSVI": np.sqrt(np.mean((np.sqrt(w_ssvi(K[j], theta[j], *q) / T[j]) - IV[j]) ** 2))})
-        ho = np.zeros(len(g), bool); ho[1:-1][::3] = True; tr = ~ho
-        qh = fit_ssvi(T[tr], theta[tr], [K[i] for i in np.where(tr)[0]], [IV[i] for i in np.where(tr)[0]])
-        Ptr = g.loc[tr, ["a", "b", "rho", "m", "s"]].to_numpy(float)
-        for j in np.where(ho)[0]:
-            th_j = np.interp(T[j], T[tr], theta[tr])
-            iv_s = np.sqrt(w_ssvi(K[j], th_j, *qh) / T[j])
-            Wn = np.array([svi.w_svi(p, K[j]) for p in Ptr])
-            iv_l = np.sqrt(np.maximum([np.interp(T[j], T[tr], Wn[:, i]) for i in range(NK)], 1e-12) / T[j])
-            rows.append({"root": r, "T": T[j], "kind": "held-out expiry",
-                         "SSVI": np.sqrt(np.mean((iv_s - IV[j]) ** 2)), "linear interp. of SVI": np.sqrt(np.mean((iv_l - IV[j]) ** 2))})
-ss = pd.DataFrame(rows); prm = pd.DataFrame(params)
-ss["index"] = ss["root"].map(NAME)
-ss["tenor"] = pd.cut(ss["T"] * 365, [0, 7.5, 30.5, 90.5, 400], labels=["2-7d", "8-30d", "31-90d", "91d+"])
-tab = ss.groupby(["kind", "index", "tenor"], observed=True)[["SSVI", "linear interp. of SVI"]].median().mul(100)
-display(tab.round(2).rename(columns=lambda c: c + " (median RMSE, vol pts)"))
-print(prm.groupby("root")[["rho", "eta", "gamma"]].median().round(3))
-""")
 
-code(r"""
+def Svi_Targets(Day_Fits):
+    """Points on each expiry's SVI smile (15 strikes from -3 to +2 standard deviations) to fit SSVI to."""
+    K_List = []
+    Iv_List = []
+    All_Params = Day_Fits[Svi_Columns].to_numpy(float)
+    Years = Day_Fits["T"].tolist()
+    K_Mins = Day_Fits["k_min"].tolist()
+    K_Maxes = Day_Fits["k_max"].tolist()
+    for Smile in range(len(Years)):
+        Spread = np.sqrt(svi.Svi_Total_Variance(All_Params[Smile], 0.0))
+        K_Values = np.linspace(max(K_Mins[Smile], -3 * Spread), min(K_Maxes[Smile], 2 * Spread), Points_Per_Smile)
+        K_List.append(K_Values)
+        Iv_List.append(svi.Svi_Implied_Vol_List(All_Params[Smile], K_Values, Years[Smile]))
+    return K_List, Iv_List
+
+
+def Ssvi_Residuals(Params, K_Values, Theta_Values, Year_Values, Target_Vols):
+    """SSVI vol minus target vol at every point."""
+    Rho = float(Params[0])
+    Eta = float(Params[1])
+    Gamma = float(Params[2])
+    Residuals = []
+    for Position in range(len(K_Values)):
+        W = W_Ssvi(K_Values[Position], Theta_Values[Position], Rho, Eta, Gamma)
+        if W < 1e-12:
+            W = 1e-12
+        Residuals.append(np.sqrt(W / Year_Values[Position]) - Target_Vols[Position])
+    return np.array(Residuals)
+
+
+def Fit_Ssvi(Years, Theta, K_List, Iv_List):
+    """Best (rho, eta, gamma) for one day, trying three starting points."""
+    # flatten all smiles
+    All_K = []
+    All_Vols = []
+    All_Years = []
+    All_Theta = []
+    for Smile in range(len(K_List)):
+        for Point in range(Points_Per_Smile):
+            All_K.append(float(K_List[Smile][Point]))
+            All_Vols.append(float(Iv_List[Smile][Point]))
+            All_Years.append(float(Years[Smile]))
+            All_Theta.append(float(Theta[Smile]))
+
+    Best = None
+    for Start in [(-0.7, 1.0, 0.4), (-0.5, 3.0, 0.3), (-0.9, 0.6, 0.6)]:
+        Result = least_squares(Ssvi_Residuals, Start, args=(All_K, All_Theta, All_Years, All_Vols),
+                               bounds=([-0.999, 1e-3, 0.0], [0.999, 20.0, 1.0]), loss="soft_l1", f_scale=0.01)
+        if Best is None or Result.cost < Best.cost:
+            Best = Result
+    return Best.x
+
+
+def Atm_Total_Variance_Curve(Day_Fits):
+    """Each expiry's ATM total variance, forced to never fall with maturity."""
+    Raw = (Day_Fits["atm_iv"] ** 2 * Day_Fits["T"]).to_numpy()
+    Curve = []
+    Highest = None
+    for Value in Raw:
+        if Highest is None or Value > Highest:
+            Highest = Value
+        Curve.append(Highest)
+    return np.array(Curve)
+
+
+def Rmse_Between(Model_Vols, Target_Vols):
+    """Root mean squared difference."""
+    Squares = []
+    for Position in range(len(Target_Vols)):
+        Difference = Model_Vols[Position] - Target_Vols[Position]
+        Squares.append(Difference * Difference)
+    return np.sqrt(np.mean(Squares))
+
+
+def Ssvi_Vols(K_Values, Theta, Params, Years):
+    """SSVI implied vols along one smile."""
+    Vols = []
+    for K in K_Values:
+        Vols.append(np.sqrt(W_Ssvi(K, Theta, Params[0], Params[1], Params[2]) / Years))
+    return Vols
+
+
+def Linear_Interp_Vols(K_Values, Years, Train_Years, Train_Params):
+    """Vols from linear interpolation (in maturity) of total variance between the training smiles."""
+    Vols = []
+    for K in K_Values:
+        Variances = []
+        for Params in Train_Params:
+            Variances.append(svi.Svi_Total_Variance(Params, K, Square_By_Multiplying=True))
+        Variance = np.interp(Years, Train_Years, Variances)
+        if Variance < 1e-12:
+            Variance = 1e-12
+        Vols.append(np.sqrt(Variance / Years))
+    return Vols
+
+
+Error_Rows = []
+Param_Rows = []
+for Root in Roots:
+    Long_Enough = Fits[Root]["T"] * 365 >= 2
+    Root_Fits = Fits[Root][Long_Enough].sort_values(["date", "T"])
+    for Trade_Date, Day_Fits in Root_Fits.groupby("date"):
+        Day_Fits = Day_Fits.reset_index(drop=True)
+        Years = Day_Fits["T"].to_numpy()
+        Theta = Atm_Total_Variance_Curve(Day_Fits)
+        K_List, Iv_List = Svi_Targets(Day_Fits)
+
+        # fit on all expiries
+        Params = Fit_Ssvi(Years, Theta, K_List, Iv_List)
+        Param_Rows.append({"root": Root, "date": Trade_Date, "rho": Params[0], "eta": Params[1], "gamma": Params[2]})
+        for J in range(len(Day_Fits)):
+            Model_Vols = Ssvi_Vols(K_List[J], Theta[J], Params, Years[J])
+            Error_Rows.append({"root": Root, "T": Years[J], "kind": "in-sample", "SSVI": Rmse_Between(Model_Vols, Iv_List[J])})
+
+        # hold out every third expiry (not the first or last)
+        Train = []
+        Test = []
+        for J in range(len(Day_Fits)):
+            if J >= 1 and J <= len(Day_Fits) - 2 and (J - 1) % 3 == 0:
+                Test.append(J)
+            else:
+                Train.append(J)
+        Train_Years = []
+        Train_Theta = []
+        Train_K = []
+        Train_Iv = []
+        for J in Train:
+            Train_Years.append(Years[J])
+            Train_Theta.append(Theta[J])
+            Train_K.append(K_List[J])
+            Train_Iv.append(Iv_List[J])
+        Train_Years = np.array(Train_Years)
+        Train_Theta = np.array(Train_Theta)
+        Holdout_Params = Fit_Ssvi(Train_Years, Train_Theta, Train_K, Train_Iv)
+        Train_Svi = Day_Fits.iloc[Train][Svi_Columns].to_numpy(float)
+
+        # predict held-out smiles
+        for J in Test:
+            Theta_J = np.interp(Years[J], Train_Years, Train_Theta)
+            Ssvi_Prediction = Ssvi_Vols(K_List[J], Theta_J, Holdout_Params, Years[J])
+            Linear_Prediction = Linear_Interp_Vols(K_List[J], Years[J], Train_Years, Train_Svi)
+            Error_Rows.append({"root": Root, "T": Years[J], "kind": "held-out expiry",
+                               "SSVI": Rmse_Between(Ssvi_Prediction, Iv_List[J]),
+                               "linear interp. of SVI": Rmse_Between(Linear_Prediction, Iv_List[J])})
+
+Errors = pd.DataFrame(Error_Rows)
+Ssvi_Params = pd.DataFrame(Param_Rows)
+Errors["index"] = Errors["root"].map(Short_Name)
+Errors["tenor"] = pd.cut(Errors["T"] * 365, [0, 7.5, 30.5, 90.5, 400], labels=["2-7d", "8-30d", "31-90d", "91d+"])
+Median_Errors = Errors.groupby(["kind", "index", "tenor"], observed=True)[["SSVI", "linear interp. of SVI"]].median().mul(100)
+
+# longer column names
+New_Names = {}
+for Column in Median_Errors.columns:
+    New_Names[Column] = Column + " (median RMSE, vol pts)"
+display(Median_Errors.round(2).rename(columns=New_Names))
+print(Ssvi_Params.groupby("root")[["rho", "eta", "gamma"]].median().round(3))
+''')
+
+Add_Code(r'''
 # Numerical arbitrage check of each day's SSVI surface; and calendar violations of per-expiry SVI on the same strike range
-kg = np.linspace(-0.6, 0.3, 400); ths = np.linspace(1e-4, 0.08, 60)
-cal_bad, fly_bad = [], []
-for _, p in prm.iterrows():
-    W = np.array([w_ssvi(kg, t, p.rho, p.eta, p.gamma) for t in ths])
-    cal_bad.append(bool((np.diff(W, axis=0) < -1e-12).any()))
-    bad = False
-    for t in ths[::6]:
-        w = W[list(ths).index(t)]; w1 = np.gradient(w, kg); w2 = np.gradient(w1, kg)
-        g = (1 - kg * w1 / (2 * w)) ** 2 - w1 ** 2 / 4 * (1 / w + 0.25) + w2 / 2
-        bad |= bool((g[2:-2] < -1e-6).any())
-    fly_bad.append(bad)
-svi_cal = []
-for r in ROOTS:
-    for d, g in fits[r][fits[r]["T"] * 365 >= 2].sort_values(["date", "T"]).groupby("date"):
-        P = g[["a", "b", "rho", "m", "s"]].to_numpy(float)
-        for i in range(len(g) - 1):
-            sd = np.sqrt(svi.w_svi(P[i], 0.0))
-            k = np.linspace(max(g["k_min"].iloc[i], g["k_min"].iloc[i + 1], -3 * sd), min(g["k_max"].iloc[i], g["k_max"].iloc[i + 1], 2 * sd), 50)
-            svi_cal.append(bool((svi.w_svi(P[i + 1], k) < svi.w_svi(P[i], k) - 1e-9).any()))
-print(f"SSVI: days with calendar arbitrage {np.mean(cal_bad):.1%}, with butterfly arbitrage {np.mean(fly_bad):.1%} (of {len(prm)} day-surfaces)")
-print(f"per-expiry SVI: adjacent expiry pairs with calendar arbitrage on the same -3..+2 sd range: {np.mean(svi_cal):.1%}")
+K_Grid = np.linspace(-0.6, 0.3, 400)
+Theta_Grid = np.linspace(1e-4, 0.08, 60)
 
-fig, ax = plt.subplots(1, 2, figsize=(11, 3.4))
-for i, r in enumerate(["SPX", "NDX"]):
-    h = tab.loc["held-out expiry"].loc[r]; ins = tab.loc["in-sample"].loc[r]
-    x = np.arange(len(h))
-    ax[i].bar(x - 0.27, ins["SSVI"], 0.26, color=CAT[2], label="SSVI, in-sample")
-    ax[i].bar(x, h["SSVI"], 0.26, color=COLOR["SPXW" if r == "SPX" else "NDXP"], label="SSVI, held-out expiry")
-    ax[i].bar(x + 0.27, h["linear interp. of SVI"], 0.26, color="#b9b8b3", label="linear interp., held-out")
-    ax[i].set_xticks(x, h.index); ax[i].set_title(f"{r}: distance to the SVI smile"); ax[i].set_ylabel("median RMSE (vol pts)")
-ax[0].legend(fontsize=8)
-plt.tight_layout(); fig.savefig(FIG / "f5_ssvi.png", bbox_inches="tight"); plt.show()
-""")
 
-md(r"""
+def Ssvi_Grid(Rho, Eta, Gamma):
+    """Total variance on the theta x k grid."""
+    Grid = []
+    for Theta in Theta_Grid:
+        Row = []
+        for K in K_Grid:
+            Row.append(W_Ssvi(K, Theta, Rho, Eta, Gamma))
+        Grid.append(Row)
+    return Grid
+
+
+def Has_Calendar_Arbitrage(Grid):
+    """True if total variance ever falls as theta (maturity) rises."""
+    for Row in range(1, len(Grid)):
+        for Col in range(len(K_Grid)):
+            if Grid[Row][Col] - Grid[Row - 1][Col] < -1e-12:
+                return True
+    return False
+
+
+def Has_Butterfly_Arbitrage(Grid):
+    """True if the Durrleman function is negative anywhere (checked on every 6th theta, numerical slopes)."""
+    Bad = False
+    for Row in range(0, len(Theta_Grid), 6):
+        W = np.array(Grid[Row])
+        Slope = np.gradient(W, K_Grid)
+        Curvature = np.gradient(Slope, K_Grid)
+        # skip the grid ends
+        for Point in range(2, len(K_Grid) - 2):
+            First = 1 - K_Grid[Point] * Slope[Point] / (2 * W[Point])
+            G = First * First - Slope[Point] * Slope[Point] / 4 * (1 / W[Point] + 0.25) + Curvature[Point] / 2
+            if G < -1e-6:
+                Bad = True
+    return Bad
+
+
+# SSVI checks per day
+Calendar_Bad = []
+Butterfly_Bad = []
+for Rho, Eta, Gamma in zip(Ssvi_Params["rho"], Ssvi_Params["eta"], Ssvi_Params["gamma"]):
+    Grid = Ssvi_Grid(Rho, Eta, Gamma)
+    Calendar_Bad.append(Has_Calendar_Arbitrage(Grid))
+    Butterfly_Bad.append(Has_Butterfly_Arbitrage(Grid))
+
+# per-expiry SVI calendar check
+Svi_Calendar_Bad = []
+for Root in Roots:
+    Long_Enough = Fits[Root]["T"] * 365 >= 2
+    Root_Fits = Fits[Root][Long_Enough].sort_values(["date", "T"])
+    for Trade_Date, Day_Fits in Root_Fits.groupby("date"):
+        All_Params = Day_Fits[Svi_Columns].to_numpy(float)
+        K_Mins = Day_Fits["k_min"].tolist()
+        K_Maxes = Day_Fits["k_max"].tolist()
+        for J in range(len(Day_Fits) - 1):
+            Spread = np.sqrt(svi.Svi_Total_Variance(All_Params[J], 0.0))
+            Low = max(K_Mins[J], K_Mins[J + 1], -3 * Spread)
+            High = min(K_Maxes[J], K_Maxes[J + 1], 2 * Spread)
+            Falls = False
+            for K in np.linspace(Low, High, 50):
+                Longer = svi.Svi_Total_Variance(All_Params[J + 1], K, Square_By_Multiplying=True)
+                Shorter = svi.Svi_Total_Variance(All_Params[J], K, Square_By_Multiplying=True)
+                if Longer < Shorter - 1e-9:
+                    Falls = True
+            Svi_Calendar_Bad.append(Falls)
+print(f"SSVI: days with calendar arbitrage {np.mean(Calendar_Bad):.1%}, with butterfly arbitrage {np.mean(Butterfly_Bad):.1%} (of {len(Ssvi_Params)} day-surfaces)")
+print(f"per-expiry SVI: adjacent expiry pairs with calendar arbitrage on the same -3..+2 sd range: {np.mean(Svi_Calendar_Bad):.1%}")
+
+Fig, Axes = plt.subplots(1, 2, figsize=(11, 3.4))
+Index_Names = ["SPX", "NDX"]
+for Number in range(len(Index_Names)):
+    Name = Index_Names[Number]
+    Held = Median_Errors.loc["held-out expiry"].loc[Name]
+    Inside = Median_Errors.loc["in-sample"].loc[Name]
+    X_Values = np.arange(len(Held))
+
+    # three bars per tenor
+    Left = []
+    Right = []
+    for X in X_Values:
+        Left.append(X - 0.27)
+        Right.append(X + 0.27)
+    if Name == "SPX":
+        Color = Index_Color["SPXW"]
+    else:
+        Color = Index_Color["NDXP"]
+    Axes[Number].bar(Left, Inside["SSVI"], 0.26, color=Palette[2], label="SSVI, in-sample")
+    Axes[Number].bar(X_Values, Held["SSVI"], 0.26, color=Color, label="SSVI, held-out expiry")
+    Axes[Number].bar(Right, Held["linear interp. of SVI"], 0.26, color="#b9b8b3", label="linear interp., held-out")
+    Axes[Number].set_xticks(X_Values, Held.index)
+    Axes[Number].set_title(f"{Name}: distance to the SVI smile")
+    Axes[Number].set_ylabel("median RMSE (vol pts)")
+Axes[0].legend(fontsize=8)
+plt.tight_layout()
+Fig.savefig(Figure_Folder / "f5_ssvi.png", bbox_inches="tight")
+plt.show()
+''')
+
+Add_Markdown(r"""
 **Result.**
 - **SSVI summarizes a whole day's surface in 3 numbers (plus the ATM curve)** and stays within about 0.5–0.7 vol points of the
   per-expiry SVI smiles in-sample.
@@ -561,7 +1248,7 @@ md(r"""
   A natural extension is a ρ that varies with maturity (eSSVI).
 """)
 
-md(r"""
+Add_Markdown(r"""
 ## Summary of the final analyses
 
 | | Finding |
@@ -575,6 +1262,7 @@ md(r"""
 **Not done:** 5-minute realized vol (needs E-mini futures intraday data).
 """)
 
-nb = nbf.v4.new_notebook(cells=cells, metadata={"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"}})
-nbf.write(nb, ROOT / "notebooks" / "final_analyses.ipynb")
+# write the notebook file
+Notebook = nbf.v4.new_notebook(cells=Cells, metadata={"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"}})
+nbf.write(Notebook, Repo_Folder / "notebooks" / "final_analyses.ipynb")
 print("wrote notebooks/final_analyses.ipynb")

@@ -1,53 +1,126 @@
-"""Black-76 prices, vega and a vectorised implied-volatility solver.
+"""Black-76 option prices, vega, and an implied-volatility solver.
 
-Index options are priced off the forward F (from put-call parity), so dividends and
-rates never have to be estimated separately:  C = DF * (F N(d1) - K N(d2)).
+Index options are priced from the forward price F (found from put-call parity),
+so we never have to estimate dividends or interest rates separately:
+
+    call price = DF * (F * N(d1) - K * N(d2))
+
+Here N is the standard normal CDF, K is the strike, and DF is the discount factor.
 """
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 from scipy.special import ndtr
 
-SQRT_2PI = np.sqrt(2.0 * np.pi)
+Sqrt_Two_Pi = np.sqrt(2.0 * np.pi)
 
 
-def _d1(F, K, T, sigma):
-    sT = sigma * np.sqrt(T)
-    return (np.log(F / K) + 0.5 * sT * sT) / sT, sT
+def Compute_D1(Forward, Strike, Years, Sigma):
+    """Return d1 and sigma * sqrt(T) for one option."""
+    # spread of the log price
+    Sigma_Root_T = Sigma * np.sqrt(Years)
+
+    # the usual d1 formula
+    Log_Ratio = np.log(Forward / Strike)
+    D1 = (Log_Ratio + 0.5 * Sigma_Root_T * Sigma_Root_T) / Sigma_Root_T
+    return D1, Sigma_Root_T
 
 
-def price(F, K, T, sigma, DF, is_call):
-    """Discounted Black-76 price; arrays broadcast."""
-    d1, sT = _d1(F, K, T, sigma)
-    d2 = d1 - sT
-    call = F * ndtr(d1) - K * ndtr(d2)
-    put = K * ndtr(-d2) - F * ndtr(-d1)
-    return DF * np.where(is_call, call, put)
+def Option_Price(Forward, Strike, Years, Sigma, Discount_Factor, Is_Call):
+    """Discounted Black-76 price of one call or put."""
+    D1, Sigma_Root_T = Compute_D1(Forward, Strike, Years, Sigma)
+    D2 = D1 - Sigma_Root_T
+
+    # call or put formula
+    if Is_Call:
+        Undiscounted = Forward * ndtr(D1) - Strike * ndtr(D2)
+    else:
+        Undiscounted = Strike * ndtr(-D2) - Forward * ndtr(-D1)
+
+    return Discount_Factor * Undiscounted
 
 
-def vega(F, K, T, sigma, DF):
-    """dPrice/dsigma (per 1.00 of vol)."""
-    d1, _ = _d1(F, K, T, sigma)
-    return DF * F * np.exp(-0.5 * d1 * d1) / SQRT_2PI * np.sqrt(T)
+def Option_Vega(Forward, Strike, Years, Sigma, Discount_Factor):
+    """How much the price moves per 1.00 of volatility, for one option."""
+    D1, Sigma_Root_T = Compute_D1(Forward, Strike, Years, Sigma)
+
+    # normal density part
+    Exp_Term = np.exp(-0.5 * D1 * D1)
+    return Discount_Factor * Forward * Exp_Term / Sqrt_Two_Pi * np.sqrt(Years)
 
 
-def implied_vol(px, F, K, T, DF, is_call, lo=1e-4, hi=5.0, iters=80):
-    """Bisection on sigma, fully vectorised.  NaN where the price is outside the no-arbitrage range."""
-    px, F, K, T, DF = (np.asarray(a, dtype=float) for a in (px, F, K, T, DF))
-    is_call = np.asarray(is_call, dtype=bool)
-    undisc = px / DF
-    intrinsic = np.where(is_call, np.maximum(F - K, 0.0), np.maximum(K - F, 0.0))
-    upper = np.where(is_call, F, K)
-    ok = (undisc > intrinsic + 1e-12) & (undisc < upper) & (T > 0)
-    a = np.full(px.shape, lo)
-    b = np.full(px.shape, hi)
-    for _ in range(iters):
-        m = 0.5 * (a + b)
-        too_high = price(F, K, T, m, 1.0, is_call) > undisc
-        b = np.where(too_high, m, b)
-        a = np.where(too_high, a, m)
-    iv = 0.5 * (a + b)
-    iv[~ok] = np.nan
-    iv[(iv <= lo * 1.01) | (iv >= hi * 0.99)] = np.nan
-    return iv
+def Option_Vega_List(Forwards, Strikes, Years_List, Sigmas, Discount_Factors):
+    """Vega for every option in the lists."""
+    Vegas = []
+    for Row in range(len(Forwards)):
+        One_Vega = Option_Vega(Forwards[Row], Strikes[Row], Years_List[Row], Sigmas[Row], Discount_Factors[Row])
+        Vegas.append(One_Vega)
+    return np.array(Vegas, dtype=float)
+
+
+def Price_Is_Valid(Undiscounted_Price, Forward, Strike, Years, Is_Call):
+    """True when the price is inside the no-arbitrage range, so a volatility exists."""
+    # value if exercised now
+    if Is_Call:
+        Intrinsic = max(Forward - Strike, 0.0)
+        Upper_Limit = Forward
+    else:
+        Intrinsic = max(Strike - Forward, 0.0)
+        Upper_Limit = Strike
+
+    # all three must hold
+    if not (Undiscounted_Price > Intrinsic + 1e-12):
+        return False
+    if not (Undiscounted_Price < Upper_Limit):
+        return False
+    if not (Years > 0):
+        return False
+    return True
+
+
+def Implied_Vol_One(Price, Forward, Strike, Years, Discount_Factor, Is_Call, Low=1e-4, High=5.0, Steps=80):
+    """Implied volatility of one option by bisection. NaN if there is no valid answer."""
+    Undiscounted_Price = Price / Discount_Factor
+
+    # no answer exists
+    if not Price_Is_Valid(Undiscounted_Price, Forward, Strike, Years, Is_Call):
+        return np.nan
+
+    # halve the range repeatedly
+    Low_Sigma = Low
+    High_Sigma = High
+    for Step in range(Steps):
+        Middle = 0.5 * (Low_Sigma + High_Sigma)
+        Model_Price = Option_Price(Forward, Strike, Years, Middle, 1.0, Is_Call)
+        if Model_Price > Undiscounted_Price:
+            High_Sigma = Middle
+        else:
+            Low_Sigma = Middle
+
+    # answer is the midpoint
+    Sigma = 0.5 * (Low_Sigma + High_Sigma)
+
+    # stuck at an edge
+    if Sigma <= Low * 1.01 or Sigma >= High * 0.99:
+        return np.nan
+    return Sigma
+
+
+def Implied_Vol(Prices, Forwards, Strikes, Years_List, Discount_Factors, Is_Call_List):
+    """Implied volatility for every option in the lists (NaN where none exists)."""
+    Vols = []
+    for Row in range(len(Prices)):
+        Price = float(Prices[Row])
+
+        # missing price
+        if math.isnan(Price):
+            Vols.append(np.nan)
+            continue
+
+        One_Vol = Implied_Vol_One(Price, float(Forwards[Row]), float(Strikes[Row]), float(Years_List[Row]),
+                                  float(Discount_Factors[Row]), bool(Is_Call_List[Row]))
+        Vols.append(One_Vol)
+    return np.array(Vols, dtype=float)

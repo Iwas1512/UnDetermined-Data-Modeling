@@ -1,9 +1,14 @@
-"""Forward price and discount factor per expiry from put-call parity.
+"""Forward price and discount factor for each expiry, from put-call parity.
 
-For European index options  C(K) - P(K) = DF * (F - K):  a straight line in K with slope -DF and
-intercept DF*F.  We regress call-minus-put mids on strike near the money, drop outliers (4 MAD),
-and read F and DF off the fit.  For short expiries (T < 0.1y) the slope is too flat to pin DF, so
-DF = exp(-r T) with r the day's rate from the longer expiries, and F = median(K + (C - P) / DF).
+For European index options, call price minus put price at the same strike K is
+
+    C(K) - P(K) = DF * (F - K)
+
+which is a straight line in K with slope -DF and intercept DF * F. We fit that line to
+call-minus-put mid prices near the money, drop outliers, and read F and DF off the line.
+For short expiries (under 0.1 years) the slope is too flat to pin down DF, so we use
+DF = exp(-r * T), with r the day's interest rate from the longer expiries, and
+F = median of K + (C - P) / DF.
 """
 
 from __future__ import annotations
@@ -11,71 +16,200 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-N_NEAR = 20          # strikes nearest the money used in the fit
-MIN_PAIRS = 5
-MAD_K, MAD_FLOOR = 4.0 * 1.4826, 0.05
-LONG_T = 0.1
-R_DEFAULT = 0.04
+Strikes_Near_Money = 20          # strikes used in the fit
+Min_Pairs = 5                    # fewest call/put pairs allowed
+Mad_Multiplier = 4.0 * 1.4826    # outlier cutoff, in MADs
+Mad_Floor = 0.05                 # smallest outlier cutoff
+Long_Years = 0.1                 # "long" expiry threshold
+Default_Rate = 0.04              # rate if none found
 
 
-def _pairs(g: pd.DataFrame):
-    c = g[(g["cp"] == "C") & g["two_sided"]].set_index("K")["mid"]
-    p = g[(g["cp"] == "P") & g["two_sided"]].set_index("K")["mid"]
-    both = c.index.intersection(p.index)
-    K = np.asarray(both, dtype=float)
-    y = (c.loc[both] - p.loc[both]).to_numpy(dtype=float)
-    if len(K) == 0:
-        return K, y
-    F0 = K[np.argmin(np.abs(y))] + y[np.argmin(np.abs(y))]
-    near = np.argsort(np.abs(K - F0))[:N_NEAR]
-    return K[near], y[near]
+def Mid_By_Strike(Group, Call_Or_Put):
+    """Dictionary {strike: mid price} for the two-sided quotes of one type ("C" or "P")."""
+    Mids = {}
+    Types = Group["cp"].tolist()
+    Two_Sided = Group["two_sided"].tolist()
+    Strikes = Group["K"].tolist()
+    Mid_Prices = Group["mid"].tolist()
+
+    # keep matching quotes
+    for Row in range(len(Types)):
+        if Types[Row] == Call_Or_Put and Two_Sided[Row]:
+            Mids[Strikes[Row]] = Mid_Prices[Row]
+    return Mids
 
 
-def _robust_line(K, y):
-    keep = np.ones(len(K), bool)
-    for _ in range(2):
-        b, a = np.polyfit(K[keep], y[keep], 1)
-        res = y - (a + b * K)
-        mad = max(np.median(np.abs(res[keep] - np.median(res[keep]))) * MAD_K, MAD_FLOOR)
-        new = np.abs(res) <= mad
-        if new.sum() < MIN_PAIRS or (new == keep).all():
+def Parity_Pairs(Group):
+    """Strikes near the money and their call-minus-put mid price, for one expiry."""
+    Call_Mids = Mid_By_Strike(Group, "C")
+    Put_Mids = Mid_By_Strike(Group, "P")
+
+    # strikes with both
+    All_Strikes = []
+    All_Differences = []
+    for Strike in Call_Mids:
+        if Strike in Put_Mids:
+            All_Strikes.append(Strike)
+            All_Differences.append(Call_Mids[Strike] - Put_Mids[Strike])
+
+    if len(All_Strikes) == 0:
+        return np.array(All_Strikes, dtype=float), np.array(All_Differences, dtype=float)
+
+    # rough forward guess
+    Best = 0
+    for Position in range(len(All_Differences)):
+        if abs(All_Differences[Position]) < abs(All_Differences[Best]):
+            Best = Position
+    Rough_Forward = All_Strikes[Best] + All_Differences[Best]
+
+    # distance from the guess
+    Distances = []
+    for Strike in All_Strikes:
+        Distances.append(abs(Strike - Rough_Forward))
+    Closest_First = np.argsort(np.array(Distances))
+
+    # keep the closest strikes
+    Near_Strikes = []
+    Near_Differences = []
+    for Position in Closest_First[:Strikes_Near_Money]:
+        Near_Strikes.append(All_Strikes[Position])
+        Near_Differences.append(All_Differences[Position])
+    return np.array(Near_Strikes, dtype=float), np.array(Near_Differences, dtype=float)
+
+
+def Robust_Line(Strikes, Differences):
+    """Fit Differences = Intercept + Slope * Strikes, refitting twice without outliers."""
+    Keep = []
+    for Position in range(len(Strikes)):
+        Keep.append(True)
+
+    for Round in range(2):
+        # points still kept
+        Kept_Strikes = []
+        Kept_Differences = []
+        for Position in range(len(Strikes)):
+            if Keep[Position]:
+                Kept_Strikes.append(Strikes[Position])
+                Kept_Differences.append(Differences[Position])
+
+        # straight-line fit
+        Line = np.polyfit(np.array(Kept_Strikes), np.array(Kept_Differences), 1)
+        Slope = Line[0]
+        Intercept = Line[1]
+
+        # distance from the line
+        Residuals = []
+        for Position in range(len(Strikes)):
+            Residuals.append(Differences[Position] - (Intercept + Slope * Strikes[Position]))
+
+        # median absolute deviation
+        Kept_Residuals = []
+        for Position in range(len(Strikes)):
+            if Keep[Position]:
+                Kept_Residuals.append(Residuals[Position])
+        Middle = np.median(np.array(Kept_Residuals))
+        Deviations = []
+        for Value in Kept_Residuals:
+            Deviations.append(abs(Value - Middle))
+        Cutoff = max(np.median(np.array(Deviations)) * Mad_Multiplier, Mad_Floor)
+
+        # new keep list
+        New_Keep = []
+        for Value in Residuals:
+            New_Keep.append(abs(Value) <= Cutoff)
+
+        # stop if too few or unchanged
+        if New_Keep.count(True) < Min_Pairs or New_Keep == Keep:
             break
-        keep = new
-    return a, b, int(keep.sum())
+        Keep = New_Keep
+
+    return Intercept, Slope, Keep.count(True)
 
 
-def expiry_forwards(ch: pd.DataFrame, r_prev: float | None = None, r_fixed: float | None = None) -> pd.DataFrame:
-    """r_fixed: use this day rate instead of estimating it (NDX uses the SPX parity rate: same risk-free rate,
-    but NDXP's long-dated quotes are too thin to pin it down)."""
-    rows, pairs = [], {}
-    for e, g in ch.groupby("expiry", sort=True):
-        K, y = _pairs(g)
-        pairs[e] = (K, y, float(g["T"].iloc[0]))
-    # 1) day's rate from long expiries
-    rs = []
-    for e, (K, y, T) in pairs.items():
-        if T >= LONG_T and len(K) >= MIN_PAIRS:
-            a, b, n = _robust_line(K, y)
-            DF = -b
-            if 0.5 < DF < 1.05 and DF > 0:
-                rs.append(-np.log(DF) / T)
-    r_day = float(np.median(rs)) if rs else (r_prev if r_prev is not None else R_DEFAULT)
-    if r_fixed is not None:
-        r_day = r_fixed
-    # 2) forward per expiry
-    for e, (K, y, T) in pairs.items():
-        if len(K) < MIN_PAIRS:
+def Forward_From_Rate(Strikes, Differences, Discount_Factor):
+    """Median of K + (C - P) / DF over the pairs."""
+    Estimates = []
+    for Position in range(len(Strikes)):
+        Estimates.append(Strikes[Position] + Differences[Position] / Discount_Factor)
+    return float(np.median(np.array(Estimates)))
+
+
+def Day_Rate(Pairs_By_Expiry, Previous_Rate, Fixed_Rate):
+    """The day's interest rate: median over long expiries of -ln(DF) / T."""
+    Rates = []
+    for Expiry in Pairs_By_Expiry:
+        Strikes, Differences, Years = Pairs_By_Expiry[Expiry]
+        if Years >= Long_Years and len(Strikes) >= Min_Pairs:
+            Intercept, Slope, Count = Robust_Line(Strikes, Differences)
+            Discount_Factor = -Slope
+            # only sensible values
+            if Discount_Factor > 0.5 and Discount_Factor < 1.05:
+                Rates.append(-np.log(Discount_Factor) / Years)
+
+    # pick the rate
+    if len(Rates) > 0:
+        Rate = float(np.median(Rates))
+    elif Previous_Rate is not None:
+        Rate = Previous_Rate
+    else:
+        Rate = Default_Rate
+
+    # override if given
+    if Fixed_Rate is not None:
+        Rate = Fixed_Rate
+    return Rate
+
+
+def Expiry_Forwards(Chain: pd.DataFrame, Previous_Rate: float | None = None,
+                    Fixed_Rate: float | None = None) -> pd.DataFrame:
+    """One row per expiry: forward F, discount factor DF, and how they were found.
+
+    Fixed_Rate: use this rate instead of estimating it. NDX uses the SPX rate (same risk-free
+    rate, but NDX's long-dated quotes are too thin to pin it down).
+    """
+    # pairs per expiry
+    Pairs_By_Expiry = {}
+    for Expiry, Group in Chain.groupby("expiry", sort=True):
+        Strikes, Differences = Parity_Pairs(Group)
+        Years = float(Group["T"].iloc[0])
+        Pairs_By_Expiry[Expiry] = (Strikes, Differences, Years)
+
+    # step 1: the day's rate
+    Rate = Day_Rate(Pairs_By_Expiry, Previous_Rate, Fixed_Rate)
+
+    # step 2: forward per expiry
+    Rows = []
+    for Expiry in Pairs_By_Expiry:
+        Strikes, Differences, Years = Pairs_By_Expiry[Expiry]
+        if len(Strikes) < Min_Pairs:
             continue
-        if T >= LONG_T:
-            a, b, n = _robust_line(K, y)
-            DF, method = -b, "ols"
-            F = a / DF if DF > 0 else np.nan
-            if not (0.5 < DF < 1.05) or abs(DF - np.exp(-r_day * T)) > 0.02:
-                DF, method = np.exp(-r_day * T), "rate"
-                F = float(np.median(K + y / DF))
+
+        if Years >= Long_Years:
+            # read off the line
+            Intercept, Slope, Count = Robust_Line(Strikes, Differences)
+            Discount_Factor = -Slope
+            Method = "ols"
+            if Discount_Factor > 0:
+                Forward = Intercept / Discount_Factor
+            else:
+                Forward = np.nan
+
+            # fall back to rate
+            Rate_Discount = np.exp(-Rate * Years)
+            Is_Sensible = Discount_Factor > 0.5 and Discount_Factor < 1.05
+            if not Is_Sensible or abs(Discount_Factor - Rate_Discount) > 0.02:
+                Discount_Factor = np.exp(-Rate * Years)
+                Method = "rate"
+                Forward = Forward_From_Rate(Strikes, Differences, Discount_Factor)
         else:
-            DF, method, n = np.exp(-r_day * T), "rate", len(K)
-            F = float(np.median(K + y / DF))
-        if np.isfinite(F) and F > 0:
-            rows.append({"expiry": e, "T": T, "F": F, "DF": DF, "n_pairs": n, "method": method, "r_day": r_day})
-    return pd.DataFrame(rows)
+            # short expiry: use rate
+            Discount_Factor = np.exp(-Rate * Years)
+            Method = "rate"
+            Count = len(Strikes)
+            Forward = Forward_From_Rate(Strikes, Differences, Discount_Factor)
+
+        # keep valid forwards
+        if np.isfinite(Forward) and Forward > 0:
+            Rows.append({"expiry": Expiry, "T": Years, "F": Forward, "DF": Discount_Factor, "n_pairs": Count,
+                         "method": Method, "r_day": Rate})
+    return pd.DataFrame(Rows)
