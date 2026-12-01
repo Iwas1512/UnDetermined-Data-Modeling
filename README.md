@@ -6,7 +6,9 @@ end-of-day data (24 Oct 2025 – 30 Jun 2026), and what they say about implied v
 **Progress report:** [`notebooks/progress_report.ipynb`](notebooks/progress_report.ipynb) ·
 PDF: [`progress_report.pdf`](notebooks/progress_report.pdf) (figures only) /
 [`progress_report_with_code.pdf`](notebooks/progress_report_with_code.pdf)<br>
-**Interactive viewer (first version):** [`app/surface_viewer.html`](app/surface_viewer.html). Download it and open it in a
+**Final analyses:** [`notebooks/final_analyses.ipynb`](notebooks/final_analyses.ipynb) (premium-size regression, excess premium by
+tenor, surface PCA, surface regimes, SSVI); figures for the slides in [`figures/`](figures/)<br>
+**Interactive viewer (v2):** [`app/surface_viewer.html`](app/surface_viewer.html). Download it and open it in a
 browser (it is self-contained; Plotly loads from a CDN).
 
 ## Layout
@@ -21,7 +23,9 @@ browser (it is self-contained; Plotly loads from a CDN).
 | `scripts/02_fit_surfaces.py` | SVI + baseline fits with strike hold-out → `svi_*.parquet` |
 | `scripts/03_build_features.py` | daily surface features, realized vol, modelling table → `daily.parquet`, `samples.parquet` |
 | `scripts/04_build_viewer.py` | `app/surface_viewer.html` |
-| `notebooks/progress_report.ipynb` | the report (EDA, visualizations, ML analyses) |
+| `notebooks/progress_report.ipynb` | the progress report (EDA, visualizations, ML analyses) |
+| `notebooks/final_analyses.ipynb` | final analyses; writes `figures/*.png`, `regimes.parquet`, `premium_by_tenor.parquet` |
+| `scripts/build_final_notebook.py` | generates `final_analyses.ipynb` from source |
 
 ## Reproduce
 
@@ -34,6 +38,8 @@ python scripts/02_fit_surfaces.py
 python scripts/03_build_features.py
 python scripts/04_build_viewer.py
 jupyter nbconvert --to notebook --execute --inplace notebooks/progress_report.ipynb
+jupyter nbconvert --to notebook --execute --inplace notebooks/final_analyses.ipynb
+python scripts/04_build_viewer.py                    # again, to add regimes and the excess premium
 ```
 
 ## Data
