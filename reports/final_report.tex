@@ -1,0 +1,171 @@
+\documentclass[10pt]{article}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{xcolor}
+\usepackage{graphicx} % only for the appendix figures
+
+% page layout without extra packages (US Letter, about 0.6 in margins)
+\setlength{\paperwidth}{8.5in}\setlength{\paperheight}{11in}
+\setlength{\pdfpagewidth}{8.5in}\setlength{\pdfpageheight}{11in}
+\setlength{\textwidth}{7.3in}\setlength{\textheight}{9.65in}
+\setlength{\oddsidemargin}{-0.4in}\setlength{\evensidemargin}{-0.4in}
+\setlength{\topmargin}{-0.6in}\setlength{\headheight}{0pt}\setlength{\headsep}{0pt}
+\setlength{\footskip}{0.3in}
+\setlength{\parindent}{0pt}\setlength{\parskip}{3pt}
+\graphicspath{{figures/}}
+
+\newcommand{\redline}{\par\vspace{1pt}{\color{red}\rule{\linewidth}{0.7pt}}\par\vspace{1pt}}
+\newcommand{\greyline}{\par\vspace{1pt}{\color{gray!60}\rule{\linewidth}{0.3pt}}\par\vspace{1pt}}
+\newcommand{\sect}[1]{\par\vspace{5pt}{\large\textbf{#1}}\par}
+\newcommand{\pt}[1]{\textbf{#1}\quad}
+\newcommand{\finalbox}[1]{\par\noindent\fcolorbox{green!50!black}{green!8}{\parbox{\dimexpr\linewidth-2\fboxsep-2\fboxrule}{#1}}\par}
+\newcommand{\fig}[2]{\par\noindent\begin{minipage}{\linewidth}\centering
+  \includegraphics[width=\linewidth,height=3.9in,keepaspectratio]{#1}\par\vspace{2pt}
+  \raggedright\small #2\end{minipage}\par\vspace{8pt}}
+
+\begin{document}
+\pagestyle{plain}
+
+{\LARGE\textbf{Reading the Market's Volatility Forecast}}\par
+Implied volatility surfaces for S\&P 500 and Nasdaq-100 index options $\cdot$ CS 418 Final Report $\cdot$ Team UIC Traders\par
+\textbf{Musa Tabally $\cdot$ Kaled Dahleh $\cdot$ Neo Uy $\cdot$ Anlil Iwas $\cdot$ Adi Latic} \quad 7 December 2026\par
+Repository: \texttt{github.com/Iwas1512/UnDetermined-Data-Modeling}
+
+%=====================================================================
+\sect{1. Question and deliverables}
+\redline
+An option is a contract that pays off if an index moves past a set price (the strike) by a set date (the expiry). Its price says how
+much the market expects the index to move. Inverting the Black--76 pricing formula turns each price into an \textbf{implied volatility
+(IV)}: the yearly volatility that makes the formula match the market price (IV $=20\%$ means moves of about 20\% a year, or about 1.3\% a day).
+IV across every strike and expiry is the \textbf{volatility surface}. \textbf{Realized volatility (RV)} is the volatility that actually happened afterwards.
+
+Our proposal asked whether option traders overestimate how much the market will move. We answer it on the two largest U.S. index option
+markets, \textbf{SPX} (S\&P 500) and \textbf{NDX} (Nasdaq-100), with three hypotheses. \textbf{H1:} implied vol is above realized vol on average
+(a \emph{volatility risk premium}). \textbf{H2:} put skew (the extra price of crash protection) is steeper after the market has fallen.
+\textbf{H3:} ``options overestimate the move most of the time'' is partly a statistical artifact, because even a fair forecast is ``too high''
+more than half the time. The table lists each member's deliverables. Figures A1--A14 are in the appendix after page 3.
+
+\vspace{2pt}
+{\small
+\begin{tabular}{@{}p{0.85in}p{1.95in}p{1.95in}p{2.0in}@{}}
+\hline
+\textbf{Member} & \textbf{ML / statistics} & \textbf{Visualizations} & \textbf{Additional work}\\ \hline
+Musa Tabally & Paired IV vs.\ RV test, Newey--West errors (H1) & A1 implied vs.\ realized; A2 premium by month and tenor & Data pipeline and cleaning (Sec.~2); interactive surface viewer\\
+Kaled Dahleh & SVI smile fits vs.\ quadratic, strike hold-out & A3 daily smiles; A4 surface and term structure & SSVI joint arbitrage-free surface (ML), A5\\
+Neo Uy & k-means clustering of smile shapes & A6 skew after declines (H2); A7 smile clusters & PCA of surface changes (A8); surface regimes + forecast regression (A9)\\
+Anlil Iwas & Logistic regression: will the market overestimate? & A10 overestimate rate vs.\ fair null (H3); A11 coefficients & Excess premium by tenor, block bootstrap (A12)\\
+Adi Latic & Random forest, permutation importance & A13 importance, error over time; A14 premium-size models & Premium-size regression: ridge, Huber, random forest\\ \hline
+\end{tabular}}
+\redline
+
+%=====================================================================
+\sect{2. Data \normalfont\normalsize(Musa Tabally)}
+\redline
+\pt{Source.} Databento \texttt{OPRA.PILLAR}. OPRA (Options Price Reporting Authority) is the consolidated tape of every U.S.\ options exchange;
+Databento is the vendor we bought it from. We took the \texttt{definition} and \texttt{statistics} files for the roots SPXW and NDXP, one file per
+trading day, 24 Oct 2025 -- 30 Jun 2026 (170 trading days). That is \textbf{4.6 million option-days} (3,065,818 SPX and 1,557,159 NDX). The raw
+files are licensed, so they are not in the repo; the scripts that clean them are.
+\greyline
+\pt{Cleaning} (\texttt{scripts/01\_prepare\_data.py}, \texttt{src/volsurf/}). Keep the last of each resent exchange record (keeping the first zeroes
+out volumes). Combine venues into best bid and ask, and drop one venue's 200,000.00 ``no offer'' placeholder. Shift open interest back one day
+(file $D$ carries day $D-1$'s value). Get each expiry's forward price and discount factor from put--call parity, $C-P=DF\,(F-K)$, which avoids
+needing dividend data. Solve IV by bisection on Black--76 at the mid price: 2.83\,M of 3.07\,M SPX series-days have a solvable IV.
+\texttt{02\_fit\_surfaces.py} fits a smile to every (index, date, expiry), \textbf{12,246 smiles}; \texttt{03\_build\_features.py} builds daily
+features and realized vol to each expiry.
+\greyline
+\pt{Submitted data.} The cleaned derived tables (forwards, smile parameters, daily features, the 10,135-row modelling table, regimes; about 5\,MB)
+are in \texttt{data/processed/}, described in \texttt{data/README.md}. Both notebooks run from them on a fresh clone.
+\redline
+
+%=====================================================================
+\sect{3. Analyses by member}
+\redline
+\pt{Musa Tabally: implied vs.\ realized vol (H1).} For each day we compare 30-day IV with the RV of the next 30 days. Consecutive windows share
+about 20 of 21 trading days, so an ordinary t-test would overstate the evidence; we use Newey--West (autocorrelation-robust) standard errors with 21 lags.
+\textbf{A1:} SPX implied vol beat the vol that followed on 71\% of days, by \textbf{+1.9 vol points} on average (15.3\% vs.\ 13.3\%, $t=2.7$).
+NDX: +1.2 points, 63\% of days, \textbf{not significant} ($t=1.0$). \textbf{A2} splits the gap by pricing month and days to expiry: mostly +1 to +5
+points, negative only for options whose life ran into the late-May/June rise in realized vol (SPX $-2$ to $-4$, NDX $-4$ to $-11$).
+\textbf{Inference:} H1 holds for SPX at the 5\% level, only just: 149 overlapping days are about 7 independent windows. The premium fails when a vol
+shock arrives that IV hadn't priced. \textbf{Additional work:} the data pipeline (Sec.~2) and an interactive viewer (\texttt{app/surface\_viewer.html}):
+pick an index and date to see the 3D surface, smiles, term structure, IV-vs-RV history, premium heatmap and regime labels.
+\greyline
+\pt{Kaled Dahleh: fitting the smile and the surface.} Each day's IV-vs-strike curve (the smile) is fitted with \textbf{SVI}, a 5-parameter curve
+for total variance, by weighted non-linear least squares (wide quotes count less). Baseline: a quadratic with the same weights. We hold out every
+third strike and score both on it. SVI's median held-out error is \textbf{0.2--1.2 vol points} by tenor, against 0.8--3.2 for the quadratic; it wins
+on 67--98\% of smiles, and about 97\% of SVI smiles are free of butterfly arbitrage (prices that allow a riskless profit). \textbf{A3:} OTM put IV is
+2--5$\times$ the at-the-money IV, steeper on a stressed day. \textbf{A4:} the term structure (IV by expiry) inverts in stress: 7-day IV was above
+90-day IV on 26\% of SPX days and 34\% of NDX days, and mean SPX 30-day IV was 19.0\% on those days vs.\ 13.9\% otherwise.
+\textbf{Additional work (SSVI, A5):} per-expiry SVI leaves calendar arbitrage in 9.9\% of adjacent expiry pairs. SSVI fits the whole day with 3
+parameters plus the at-the-money curve: \textbf{no arbitrage on any of the 340 day-surfaces}, within 0.4--0.7 vol points of the SVI smiles, but on
+held-out expiries plain linear interpolation of SVI is closer (0.15--0.8 vs.\ 0.5--1.0). \textbf{Inference:} five numbers describe a smile to within
+the quoted spread; SSVI trades about 0.5 vol points of accuracy for an arbitrage-free surface.
+\greyline
+\pt{Neo Uy: skew, smile shapes and regimes (H2).} \textbf{A6:} 30-day skew = IV at the 95\% strike minus IV at the 105\% strike. Its rank
+correlation with the previous month's return is \textbf{$-0.64$ (SPX) and $-0.66$ (NDX)}; the fitted lines put skew about 3 vol points higher after
+a 5\% drop than after a 10\% rally. \textbf{k-means (A7):} each smile is sampled on a fixed grid and divided by its at-the-money IV, so only its shape
+is clustered. Silhouette picks $k=2$ (0.50): a gentler smile, mostly short-dated, and a steep straight-line skew, mostly long-dated; in the 8--30-day
+band the cluster switches with sell-offs and rallies. \textbf{Additional work:} PCA of daily changes in a 25-point surface grid (\textbf{A8}): the first
+component, a level shift about 3$\times$ larger at 7 days than at 90, explains \textbf{95\%} of daily moves (term structure 3\%, short-dated shape
+$<1\%$). k-means on whole daily surfaces (\textbf{A9}) finds a calm regime (upward term structure, SPX IV30 13.4\%) and a stress regime (inverted,
+17.7\%). In a Newey--West regression of next-30-day RV on IV30 and a stress indicator, the indicator adds nothing ($t=-0.2$ SPX, $-0.5$ NDX).
+\textbf{Inference:} H2 holds. Surface shape carries regime information, but it's already in the IV level.
+\greyline
+\pt{Anlil Iwas: is ``overestimate'' predictable, and compared with what? (H3).} \textbf{A10:} if IV is fair and returns are normal, realized
+variance over $n$ days is $\sigma^2\chi^2_n/n$, which lands below its mean 68\% of the time for $n=1$. So we test the observed ``overestimate'' rate
+against this null, with 95\% error bars from a bootstrap over trade dates. 1--3-day options (64--72\%) sit between the normal and fat-tailed nulls;
+SPX options from about 2 weeks out overestimate 72--88\% of the time, above the stricter fat-tailed null from 3--4 weeks. \textbf{Logistic regression
+(A11):} one sample per (index, date, expiry), label 1 if RV to expiry $<$ IV, 12 features known on the trade date. Trained before 1 Apr 2026 (81\%
+overestimate) and tested after (60\%), it predicts ``overestimate'' for everything: accuracy 0.60, the base rate, AUC 0.46; leave-one-month-out
+mean AUC 0.56. \textbf{Additional work (A12):} we measure the premium as a size, subtract the fair-pricing value of $\ln(RV/IV)$, and use a
+moving-block bootstrap. 1--3-day options are fair. SPX IV is \textbf{13--14\% above fair at 16--61 days} (CI excludes zero from 16 days out;
+realized variance was 79--84\% of implied); every NDX interval covers zero. \textbf{Inference:} H3 holds. Short options look fairly priced once the
+right null is used, and the evidence for a premium is in SPX options of one to two months.
+\greyline
+\pt{Adi Latic: non-linear and size models.} \textbf{Random forest (A13):} same task and split as the logistic regression. It also predicts
+``overestimate'' for every test sample (AUC 0.45; leave-one-month-out mean AUC 0.57, accuracy 0.64 vs.\ 0.72 for the base rate). Permutation importance
+shows shuffling 30-day skew \emph{improves} test AUC: the relation learned in November--March reversed in April--June. \textbf{Additional work (A14):}
+the yes/no label throws away how big the miss was, so we predicted $y=\ln(RV/IV)$ with ridge, Huber and random-forest regression under purged
+leave-one-month-out CV (training windows never overlap the test month). Every model has \textbf{negative out-of-sample $R^2$} (ridge $-0.16$, Huber
+$-0.10$, forest $-0.16$, tenor-only line $-0.02$). The models rank expiries on a given day with rank correlation 0.13--0.17 against raw $y$, but that's
+just the fair-pricing effect of tenor; against the excess premium it is $-0.02$ to $+0.03$, every CI covering zero. \textbf{Inference:} neither
+\emph{when} options are rich nor \emph{which expiry} is richest is predictable from these features in 8 months.
+\redline
+
+%=====================================================================
+\sect{4. Results}
+\redline
+\finalbox{\small
+\textbf{Do traders overestimate the move?} For SPX, yes, by a measurable amount: 30-day IV beat later RV by 1.9 vol points ($t=2.7$), and options of
+16--61 days were priced 13--14\% above fair. For NDX the premium isn't distinguishable from zero.\\[2pt]
+\textbf{``Options overestimate most of the time'' is partly an artifact (H3).} A fair forecast is too high 52--68\% of the time on its own. Net of that,
+1--3-day options are fairly priced.\\[2pt]
+\textbf{Skew rises after declines (H2)}, rank correlation about $-0.65$, partly because the whole smile moves up with volatility.\\[2pt]
+\textbf{The surface is low-dimensional.} SVI describes a smile to 0.2--1.2 vol points; one level factor explains 95\% of daily moves; regimes add nothing
+beyond the IV level.\\[2pt]
+\textbf{Timing isn't predictable.} Two classifiers and three regressions fail to beat simple baselines. All options priced on one date share one future
+path, so 10,135 samples hold about 8 independent months of outcomes, and the monthly overestimate rate ranged from 24\% to 99\%. The stable signal is
+cross-sectional: which tenors are rich on average.}
+\greyline
+\pt{Limitations.} One 8-month window, so long-tenor intervals rest on 2--9 independent outcomes. Realized vol is close-to-close; the planned 5-minute
+realized vol from E-mini futures wasn't done because we don't have the intraday data. SSVI was scored against SVI smiles, not raw quotes.
+\redline
+
+%=====================================================================
+\newpage
+\sect{Appendix: figures}
+\fig{pr_cell28_0.png}{\textbf{A1 (Musa Tabally).} 30-day implied vol against the vol realized over the following 30 days. Grey: implied ended above realized; red: below. Table: averages and Newey--West t-statistics (21 lags).}
+\fig{pr_cell32_0.png}{\textbf{A2 (Musa Tabally).} Mean implied-minus-realized vol (vol points) by the month the option was priced and its days to expiry. Blue: implied above realized; red: below.}
+\fig{pr_cell20_0.png}{\textbf{A3 (Kaled Dahleh).} SPX smiles at four expiries on a calm day (top, 15 Jan 2026) and on the highest-IV day in the sample (bottom, 27 Mar 2026). Grey bars: quoted bid--ask range in vol terms; blue: SVI fit; dashed: quadratic baseline.}
+\fig{pr_cell24_0.png}{\textbf{A4 (Kaled Dahleh).} Left and middle: SPX implied-vol surface (7--180 days) on a calm and a stressed day. Right: 7-, 30- and 90-day at-the-money IV over time for both indexes.}
+\fig{f5_ssvi.png}{\textbf{A5 (Kaled Dahleh).} SSVI's median distance to the per-expiry SVI smiles, in-sample and on held-out expiries, against linear interpolation of SVI between neighbouring expiries.}
+\fig{pr_cell40_1.png}{\textbf{A6 (Neo Uy).} Left: 30-day put skew (IV at the 95\% strike minus IV at the 105\% strike) against the previous 21-day index return, with fitted lines. Right: skew relative to 30-day at-the-money IV over time.}
+\fig{pr_cell61_0.png}{\textbf{A7 (Neo Uy).} Left: mean smile shape per k-means cluster (IV / at-the-money IV, shaded 10--90\% band). Middle: cluster mix by index and tenor. Right: SPX 30-day IV coloured by that day's typical 8--30-day smile cluster.}
+\fig{f3_pca.png}{\textbf{A8 (Neo Uy).} First three principal components of daily changes in the 25-point surface grid (5 tenors $\times$ 5 strikes), with the share of variance each explains.}
+\fig{f4_regimes.png}{\textbf{A9 (Neo Uy).} 30-day IV coloured by the surface-shape regime from k-means on whole daily surfaces: calm (upward term structure) or stress (inverted).}
+\fig{pr_cell36_0.png}{\textbf{A10 (Anlil Iwas).} Share of options whose realized vol to expiry came in below implied, by days to expiry, against the fair-pricing null (solid: normal returns; dashed: fat-tailed t(4) returns). Error bars: 95\% bootstrap over trade dates.}
+\fig{pr_cell52_0.png}{\textbf{A11 (Anlil Iwas).} Left: standardized logistic-regression coefficients (effect on the log-odds of ``overestimate'' per standard deviation). Right: test accuracy by index and tenor, logistic regression against the always-``overestimate'' baseline.}
+\fig{f2_excess_premium.png}{\textbf{A12 (Anlil Iwas).} Left: excess premium (implied vol above fair, \%) by tenor after removing the fair-pricing effect. Right: mean realized / implied variance (1 = fair). Error bars: 95\% moving-block bootstrap over trade dates.}
+\fig{pr_cell54_0.png}{\textbf{A13 (Adi Latic).} Left: random-forest permutation importance (drop in test ROC AUC when a feature is shuffled). Right: test error rate by trade date (5-day average), random forest against the always-``overestimate'' baseline.}
+\fig{f1_premium_regression.png}{\textbf{A14 (Adi Latic).} Left: out-of-sample $R^2$ of the premium-size models under purged leave-one-month-out CV. Right: rank correlation of each model's prediction with the outcome across expiries on each date, against raw $\ln(RV/IV)$ and against the excess premium (95\% CI, bootstrap over dates).}
+
+\end{document}
