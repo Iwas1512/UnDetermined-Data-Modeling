@@ -27,16 +27,19 @@ Add_Markdown(r"""
 
 CS 418 Project · Team UIC Traders · follows `progress_report.ipynb`
 
-This notebook carries out the plan in Section 8 of the progress report, using only the derived tables committed in
-`data/processed/`, so it runs from a fresh clone. Figures are also written to `figures/` for the slides.
+This notebook finishes the plan from Section 8 of the progress report. It only uses the tables in `data/processed/`, so it runs
+right after cloning the repo. Figures are also saved to `figures/`.
 
-| Plan item | Section here | Status |
+| Plan item | Section | Status |
 |---|---|---|
-| Redesign ML 2/3: predict the **size** of the premium, rank tenors, purged monthly CV, block bootstrap | F1, F2 | done |
-| PCA of daily surface changes; cluster **whole daily surfaces**; does the regime predict next-month realized vol? | F3, F4 | done |
-| Joint surface across expiries (**SSVI**), calendar-arbitrage-free, compared with per-expiry SVI | F5 | done (against the SVI smiles; see caveat) |
-| 5-minute realized vol from E-mini futures | — | **not done**: needs intraday futures data we do not have |
-| Interactive page v2 | `app/surface_viewer.html` | premium heatmap and clusters added |
+| Predict **how much** IV is too high, not just yes/no | F1, F2 | done |
+| PCA of daily surface changes; cluster whole days | F3, F4 | done |
+| One surface across all expiries (SSVI) | F5 | done |
+| Volatility from 5-minute futures prices | — | **not done** (no data) |
+| Interactive page v2 | `app/surface_viewer.html` | updated |
+
+**Words used.** *IV* (implied volatility) is the size of move an option's price predicts. *RV* (realized volatility) is how much
+the index actually moved. A *point* is one percentage point of volatility. In the tables and charts, *tenor* means days to expiry.
 """)
 
 Add_Code(r'''
@@ -150,30 +153,22 @@ print(f"{len(Samples):,} (index, date, expiry) samples; {Daily['date'].nunique()
 
 # ---------------- F1
 Add_Markdown(r"""
-## F1. Redesigned prediction task: the *size* of the premium
+## F1. Predicting *how much* IV is too high
 
-**Why the change.** ML 2/3 in the progress report predicted a yes/no label ("did implied exceed realized?"). The label
-throws away how large the miss was, and its base rate swung from 24% to 99% between months. We now predict the
-**log volatility ratio**
+ML 2/3 in the progress report only predicted yes/no: "was IV too high?" Now we predict how far off it was:
 
-$$y = \ln\frac{\sigma_{\text{realized to expiry}}}{\sigma_{\text{ATM implied}}} = \tfrac12 \ln\frac{RV_{\text{total}}}{IV^2 T}$$
+$$y = \ln(RV / IV)$$
 
-so $y<0$ means the option overestimated the move, and $y=-0.10$ means realized vol came in about 10% below implied.
+Below 0 means IV was too high. For example, $y = -0.10$ means the actual move was about 10% smaller than predicted.
 
-**Models** (same 12 features as ML 2/3, with IV/RV21 in logs):
-- baselines: *zero* (implied vol is an unbiased forecast), *training mean*, *linear on tenor + index* (the cross-sectional signal from Viz 5)
-- ridge regression, Huber regression (robust to the 1–3-day outliers), random forest
+**Models:** three simple baselines (always 0, always the training average, a straight line on days to expiry and index), plus ridge
+regression, Huber regression and a random forest, all with the same 12 features as ML 2/3.
 
-**Evaluation.** Purged leave-one-month-out CV, as in the progress report: for each test month, train only on samples whose
-[trade date, expiry] window does not overlap that month. Two scores:
-1. **Out-of-sample R²** against the variance of $y$ (negative = worse than predicting the overall mean).
-2. **Cross-sectional rank correlation:** on each (index, date), Spearman between the prediction and the outcome across expiries,
-   averaged over dates. This asks "can the model rank which tenors are most overpriced *today*?". 95% CI from a bootstrap over
-   trade dates (expiries priced on one date share one future path).
+**Testing:** we test on one month at a time and train only on options that don't overlap that month. We score each model two
+ways: R² (below 0 means worse than guessing the average), and whether it ranks each day's expiry dates in the right order.
 
-The ranking is scored against two outcomes. Raw $y$ has a mechanical tenor effect: even when implied vol is exactly right, $E[y]$ is
-−0.64 for a 1-day option and about −0.02 at one month (the fair-pricing value, derived in F2). Any model that knows the tenor can
-rank on that effect alone. So we also score against the **excess premium**, $y$ minus the fair-pricing value, which removes it.
+**A catch:** even when IV is exactly right, $y$ is negative on average, and more so for short options (F2 explains why). So we
+also score the ranking against the **excess premium**: $y$ minus the value it would have if IV were exactly right.
 """)
 
 Add_Code(r'''
@@ -466,37 +461,25 @@ plt.show()
 
 Add_Markdown(r"""
 **Result.**
-- **No model predicts the size of the premium out of sample.** Every model has negative out-of-sample R². The models that use
-  market-state features (ridge, Huber, forest) do *worse* than the simple tenor + index line. This confirms, with a better-posed
-  target, the negative result of ML 2/3: *when* options are overpriced is not predictable from these features over 8 months.
-- **The apparent ranking skill is the fair-pricing effect.** Against raw $y$, the tenor-only model's ordering of expiries has a rank
-  correlation of about +0.17 with the outcome, CI clear of zero. But that model only orders expiries by days to expiry, and the
-  fair-pricing value of $y$ rises with tenor by construction. Scored against the excess premium, the same ordering has a rank
-  correlation of about −0.01, and no model's interval excludes zero. The models do not rank which expiries are richest.
-- So these features predict neither **when** options are rich nor **which expiries** are rich on a given day. Whether the *average*
-  premium differs by tenor is a separate question, measured in F2.
+- **No model works.** Every R² is below 0, and the models with market features do worse than the simple straight line.
+- **The ranking only looks good because of the catch.** Against raw $y$ the ranking correlation is about +0.17; against the
+  excess premium it is about 0.
+- So these features can't tell us *when* options are overpriced, or *which* expiry date is most overpriced on a given day.
 """)
 
 # ---------------- F2
 Add_Markdown(r"""
-## F2. The premium by tenor, net of the fair-pricing effect (H3, as a size)
+## F2. Which options are overpriced on average? (H3)
 
-Viz 5 showed that a fair forecast "overestimates" more than half the time. The same skew biases the **log ratio**: if implied vol is
-exactly right and returns are normal, realized variance over *n* days is $\sigma^2\chi^2_n/n$, so
+As Viz 5 showed, a fair prediction is "too high" more than half the time, so $y$ is below 0 even when IV is fair. Assuming normal
+daily returns, we can calculate this **fair-pricing value**: about −0.64 for a 1-day option and −0.02 for a one-month option.
+What is left after subtracting it is the **excess premium**.
 
-$$E[y \mid \text{fair}] = \tfrac12\,E\!\left[\ln \tfrac{\chi^2_n}{n}\right] = \tfrac12\left[\psi(n/2) + \ln(2/n)\right]$$
+That calculation assumes volatility stays constant, which can make options look more overpriced than they are. So we also
+report the **variance ratio**, RV² ÷ IV², which averages 1 when IV is fair. Below 1 means IV was too high.
 
-which is −0.64 for a 1-day option and about −0.02 at one month. We subtract it and call the rest the **excess premium**.
-Here *n* is the number of daily returns in the option's life (trading days, exchange holidays excluded).
-
-**The null is only approximate.** It assumes constant volatility. When volatility itself varies, realized variance is more dispersed
-than $\chi^2_n$, the log ratio is pulled further below zero, and the excess premium overstates how rich options are. So we also report the
-**variance ratio** $RV_{\text{total}}/(IV^2T)$, whose mean is 1 under fair pricing whatever the distribution of returns. A mean below 1
-means implied variance exceeded realized variance on average.
-
-**Error bars.** Options priced on adjacent dates share almost all of their realized window, so trade dates are not independent. The 95%
-intervals are a **moving-block bootstrap over trade dates**: blocks of consecutive dates are resampled, with block length equal to the
-bucket's median trading days to expiry (capped at 42 days, a quarter of the sample).
+Error bars use a **block bootstrap**: we resample whole stretches of days instead of single days, because neighbouring days
+share almost the same future.
 """)
 
 Add_Code(r'''
@@ -659,30 +642,19 @@ plt.show()
 
 Add_Markdown(r"""
 **Result.**
-- **1–3-day options are fairly priced:** once the fair-pricing effect is removed, their excess premium is about zero, and the variance
-  ratio is about 1 (both intervals cover the fair value).
-- **SPX has a premium from about two weeks out, and it is only just detectable.** Against the constant-vol null, SPX implied vol is
-  about 10–11% above fair at 4–15 days and 13–14% at 16–61 days. The block-bootstrap intervals cover zero at 4–15 days and exclude it
-  from 16 days out. The variance ratio agrees in direction (realized variance is 79–84% of implied from 16 days out), but its
-  interval excludes 1 only from 32 days out.
-- **NDX shows no detectable premium.** Its log excess is about half of SPX's, every interval covers zero, and its variance ratio is
-  0.93–1.03 from 4 days out, with every interval covering 1.
-- **Part of the log excess is the null, not the market.** The observed spread of $y$ is wider than the constant-vol null allows (at
-  16–31 days, sd 0.24 for SPX and 0.26 for NDX against 0.19), so the null understates the fair-pricing effect. That is why the
-  log excess reads NDX as about 7% rich while its realized variance was 93–103% of implied.
-- The raw log gap in Viz 4 is *largest* for the shortest options only because of the fair-pricing effect. Net of it, short options
-  are fair, and the evidence for a premium is in **SPX options of about one to two months**.
-- Caveat: one 8-month period. With blocks as long as the tenor there are few independent outcomes (about 9 at 16–31 days, 2–3 beyond
-  two months), so the long-tenor intervals are themselves rough.
+- **Options with 1–3 days left are fairly priced.**
+- **SPX options with 16–61 days left are about 13–14% overpriced**, and their error bars exclude zero. At 4–15 days the error
+  bars still include zero. The variance ratio agrees (79–84%), but its error bars exclude 1 only from 32 days out.
+- **NDX shows no clear overpricing.** Every error bar includes zero, and its variance ratio is close to 1 (0.93–1.03 beyond 3 days).
+- **Caveat:** 8 months gives few independent outcomes for long options, so their error bars are rough.
 """)
 
 # ---------------- F3
 Add_Markdown(r"""
-## F3. What moves the surface? PCA of daily changes
+## F3. How does the surface move each day? (PCA)
 
-Each day's SVI surface is sampled on a fixed grid: 5 tenors (7, 14, 30, 60, 90 days) × 5 strikes at fixed standardized
-moneyness $x = \ln(K/F)/(0.15\sqrt{T}) \in \{-1.5, -1, -0.5, 0, +0.5\}$ (a fixed 15% scale, so the grid does not move with the vol level).
-That gives 25 implied vols per day. We run PCA on the **day-to-day changes** of these 25 numbers, separately for SPX and NDX.
+We read each day's surface at 25 points (5 expiries from 7 to 90 days × 5 strikes) and run PCA on the day-to-day changes,
+separately for SPX and NDX.
 """)
 
 Add_Code(r'''
@@ -794,26 +766,26 @@ plt.show()
 ''')
 
 Add_Markdown(r"""
-**Result.** Three factors explain about 99% of daily surface moves, for both indexes:
-- **PC1, level (~95%):** the whole surface moves up or down together, about 3 times as much at 7 days as at 90 days.
-- **PC2, term structure (~3%):** the short end moves against the long end (the inversion seen in Viz 2).
-- **PC3, short-dated shape (<1%):** the 7–14-day smile changes on its own (its skew for SPX, its level for NDX).
+**Result.** Three patterns explain about 99% of the daily changes:
+- **PC1 (~95%):** the whole surface moves up or down, about 3× more at 7 days than at 90 days.
+- **PC2 (~3%):** short-term IV moves against long-term IV.
+- **PC3 (<1%):** short-term smiles change shape.
 
-So a day's change in the volatility surface is almost one number. Combined with F1, this explains why market-state features do so little:
-most of the information is a single level that is already in the price.
+So each day's change is almost one number, the overall level, and that level is already in the price. This is why market
+features help so little in F1.
 """)
 
 # ---------------- F4
 Add_Markdown(r"""
-## F4. Regimes: clustering whole daily surfaces
+## F4. Calm days and stressed days (clustering)
 
-The progress report's ML 4 clustered single smiles. Here each **day** is one observation: the 25-point surface from F3, divided by
-that day's 30-day ATM vol so that only its *shape* (term structure and skew) is clustered. k-means, k chosen by silhouette.
-Then we test whether the regime adds anything to the 30-day implied vol as a forecast of the next 30 days' realized vol:
+Here each **day** is one data point: the 25 numbers from F3, divided by that day's 30-day IV so only the shape counts. We
+cluster the days with k-means (k picked by silhouette score). Then we check whether the cluster helps predict the next 30 days'
+volatility beyond 30-day IV:
 
-$$RV30_{t\to t+30} = a + b\,IV30_t + c\cdot \mathbb 1[\text{regime}_t = \text{stress}] + e_t$$
+$$RV_{\text{next 30 days}} = a + b \cdot IV_{30} + c \cdot \text{stressed}$$
 
-with Newey–West standard errors (21 lags), because the 30-day windows overlap.
+The t-statistics are adjusted for overlapping 30-day windows (Newey–West).
 """)
 
 Add_Code(r'''
@@ -932,34 +904,23 @@ plt.show()
 
 Add_Markdown(r"""
 **Result.**
-- **Two regimes per index.** Silhouette picks *k* = 2: a calm regime with an upward-sloping term structure and a stress regime with an
-  inverted one, higher IV and steeper skew. Stress days follow flat 21-day returns (about zero, against +3–4% before calm days),
-  not losses. They line up with the sell-offs in Viz 2 and Viz 6.
-- **The regime does not add forecasting power beyond IV30.** Once IV30 is in the regression, the stress indicator's Newey–West t-statistic
-  is small. The shape information is mostly already in the level (consistent with F3).
-- Caveat: the clusters are fitted on the whole window (the labels use future days' shapes), and there are only ~7 independent 30-day windows.
+- **Two clusters per index.** On *calm* days long-term IV is above short-term IV. On *stressed* days it's the reverse, and IV
+  is higher. Stressed days line up with the sell-offs in Viz 2 and Viz 6.
+- **The cluster doesn't help.** Once 30-day IV is in the regression, the stressed-day term is not significant.
+- **Caveat:** there are only about 7 independent 30-day windows.
 """)
 
 # ---------------- F5
 Add_Markdown(r"""
-## F5. One surface per day: SSVI against per-expiry SVI
+## F5. One surface per day: SSVI vs. SVI
 
-Per-expiry SVI fits each smile well (ML 1) but leaves calendar arbitrage in the wings, because each expiry is fitted alone. **SSVI**
-(Gatheral–Jacquier 2014) describes the whole day with the ATM total-variance curve $\theta_t$ plus three numbers:
+SVI fits each expiry on its own, so neighbouring expiries can disagree and create **impossible prices** (prices that would
+allow a risk-free profit). **SSVI** fits a whole day at once with just 3 numbers (plus each expiry's IV at today's price) and is
+designed to avoid them.
 
-$$w(k,\theta_t)=\tfrac{\theta_t}{2}\Big(1+\rho\varphi(\theta_t)k+\sqrt{(\varphi(\theta_t)k+\rho)^2+1-\rho^2}\Big),\qquad \varphi(\theta)=\frac{\eta}{\theta^{\gamma}(1+\theta)^{1-\gamma}}$$
-
-$\theta_t$ = each expiry's ATM total variance (forced non-decreasing in $T$). We fit $(\rho,\eta,\gamma)$ per day by least squares, with
-$\gamma\in[0,1]$, $\eta\in(0,20]$.
-
-**Test.**
-- *In-sample:* how far the SSVI surface is from each expiry's SVI smile, on −3 to +2 standard deviations.
-- *Held-out expiries:* drop every third expiry, re-fit, and predict the dropped smiles. Baseline = linear interpolation of total
-  variance between neighbouring SVI smiles (the method used for the constant-maturity features).
-- *Arbitrage:* checked numerically on a dense grid.
-
-**Caveat.** The target is the SVI smile, not the raw quotes (the quote tables are not in the repo). SVI is within ~0.3–1 vol points of
-quotes on held-out strikes (ML 1), so errors here are relative to that. Re-running against quotes needs the local quote tables.
+We check how close SSVI stays to the SVI curves, how well it predicts an expiry we leave out (against a straight-line blend of
+the neighbouring SVI curves), and whether any impossible prices remain. We compare with the SVI curves, not raw prices, because
+the price tables aren't in the repo.
 """)
 
 Add_Code(r'''
@@ -1237,29 +1198,24 @@ plt.show()
 
 Add_Markdown(r"""
 **Result.**
-- **SSVI summarizes a whole day's surface in 3 numbers (plus the ATM curve)** and stays within about 0.5–0.7 vol points of the
-  per-expiry SVI smiles in-sample.
-- **It removes the arbitrage:** none of the 340 fitted day-surfaces shows calendar or butterfly arbitrage on the test grid. Per-expiry SVI
-  has calendar arbitrage in about 10% of adjacent expiry pairs over the same −3 to +2 standard-deviation range (more in the far wings,
-  Section 6 of the progress report).
-- **It is not a better interpolator.** For a held-out expiry, linear interpolation between the neighbouring SVI smiles is closer
-  (0.15–0.8 vs 0.5–1.0 vol points), because a single ρ per day cannot follow the steeper short-dated skew.
-- **Trade-off:** use per-expiry SVI for accuracy and SSVI when an arbitrage-free surface is required (e.g. for pricing or simulation).
-  A natural extension is a ρ that varies with maturity (eSSVI).
+- **SSVI removes the impossible prices.** None in 340 days, against about 10% of neighbouring expiry pairs for separate SVI
+  fits. It stays within about 0.4–0.7 points of SVI.
+- **It is worse at filling in a missing expiry.** The straight-line blend is closer (0.15–0.8 vs. 0.5–1.0 points).
+- So: use SVI for accuracy, and SSVI when the surface must have no impossible prices.
 """)
 
 Add_Markdown(r"""
-## Summary of the final analyses
+## Summary
 
 | | Finding |
 |---|---|
-| F1 | No model predicts the **size** of the premium over time (all out-of-sample R² < 0). The models' ranking of tenors on a given day (ρ ≈ +0.17 against raw log(RV/IV)) is the fair-pricing effect: against the excess premium it is about zero. |
-| F2 | After removing the fair-pricing effect, **1–3-day options are fairly priced**. SPX implied vol is about 13–14% above fair at 16–61 days (block-bootstrap CI excludes zero from 16 days out; the variance ratio's excludes 1 from 32 days out). The **NDX premium is not distinguishable from zero**. |
-| F3 | About 95% of daily surface moves are a **level shift**, about 3 times larger at 7 days than at 90 (not a parallel one). Term structure ~3%, skew/curvature <1%. |
-| F4 | Daily surfaces fall into a **calm** and a **stress** regime. The regime does **not** improve on IV30 as a forecast of next-month realized vol. |
-| F5 | **SSVI** gives an arbitrage-free surface at a cost of about 0.5 vol points. It does not beat linear interpolation of SVI on held-out expiries. |
+| F1 | No model predicts **how much** IV is too high (every R² is below 0). Ranking the expiry dates only looks good until we correct for the catch. |
+| F2 | **1–3-day options are fairly priced.** SPX options with 16–61 days left are about **13–14% overpriced**. NDX shows no clear overpricing. |
+| F3 | About 95% of daily surface changes are the **whole surface moving up or down**. |
+| F4 | Days split into **calm** and **stressed** clusters, but the cluster doesn't help predict next month's volatility. |
+| F5 | **SSVI** removes impossible prices but is about 0.5 points less accurate than SVI. |
 
-**Not done:** 5-minute realized vol (needs E-mini futures intraday data).
+**Not done:** volatility from 5-minute futures prices (we don't have that data).
 """)
 
 # write the notebook file
