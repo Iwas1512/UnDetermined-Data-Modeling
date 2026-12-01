@@ -69,8 +69,9 @@ def payload() -> dict:
             out[name]["regime"] = [rg.get(x) for x in f["date"].unique()]
         if prem is not None:
             pr = prem[prem["index"] == name]
-            out[name]["prem"] = {"tenor": pr["tenor"].tolist(), "mid": [r6(-v * 100) for v in pr["excess premium"]],
-                                 "lo": [r6(-v * 100) for v in pr["CI high"]], "hi": [r6(-v * 100) for v in pr["CI low"]]}
+            pct = lambda col: [r6((np.exp(-v) - 1) * 100) for v in pr[col]]  # log excess -> implied vol above fair, %
+            out[name]["prem"] = {"tenor": pr["tenor"].tolist(), "mid": pct("excess premium"),
+                                 "lo": pct("CI high"), "hi": pct("CI low")}
     return out
 
 
@@ -105,7 +106,8 @@ footer{max-width:1280px;margin:auto;padding:0 16px 24px;color:var(--muted);font-
 <footer>Surface: total variance interpolated linearly in maturity between fitted expiries (7 to 180 days). Smiles drawn only over each expiry's quoted strike range.
 Realized vol = volatility of the index over the following 30 calendar days (blank for the last month).
 Shaded days: "stress" surface regime (inverted term structure; k-means on daily surface shapes). Heatmap: mean ATM implied minus realized vol to expiry, by the month the option was priced.
-Excess premium: implied vol above what a fair forecast would give, after removing the skew of realized variance (95% bootstrap over trade dates).</footer>
+Excess premium: how far implied vol is above what a fair forecast would give, exp(&minus;log excess) &minus; 1, after removing the skew of realized variance under a constant-vol null.
+Bars: 95% moving-block bootstrap over trade dates; a bar that crosses zero means no detectable premium.</footer>
 <script>
 const DATA = __DATA__;
 const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();

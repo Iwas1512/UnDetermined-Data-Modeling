@@ -31,7 +31,7 @@ This notebook carries out the plan in Section 8 of the progress report, using on
 """)
 
 code(r"""
-import sys, warnings
+import sys
 from pathlib import Path
 import numpy as np, pandas as pd, matplotlib.pyplot as plt
 from scipy import stats, special
@@ -41,7 +41,6 @@ ROOT_DIR = Path.cwd().parent if Path.cwd().name == "notebooks" else Path.cwd()
 sys.path.insert(0, str(ROOT_DIR / "src"))
 from volsurf import svi
 
-warnings.filterwarnings("ignore")
 DATA = ROOT_DIR / "data" / "processed"
 FIG = ROOT_DIR / "figures"; FIG.mkdir(exist_ok=True)
 ROOTS = ["SPXW", "NDXP"]
@@ -99,9 +98,13 @@ so $y<0$ means the option overestimated the move, and $y=-0.10$ means realized v
 **Evaluation.** Purged leave-one-month-out CV, as in the progress report: for each test month, train only on samples whose
 [trade date, expiry] window does not overlap that month. Two scores:
 1. **Out-of-sample R²** against the variance of $y$ (negative = worse than predicting the overall mean).
-2. **Cross-sectional rank correlation:** on each (index, date), Spearman between predicted and realized $y$ across expiries,
+2. **Cross-sectional rank correlation:** on each (index, date), Spearman between the prediction and the outcome across expiries,
    averaged over dates. This asks "can the model rank which tenors are most overpriced *today*?". 95% CI from a bootstrap over
    trade dates (expiries priced on one date share one future path).
+
+The ranking is scored against two outcomes. Raw $y$ has a mechanical tenor effect: even when implied vol is exactly right, $E[y]$ is
+−0.64 for a 1-day option and about −0.02 at one month (the fair-pricing value, derived in F2). Any model that knows the tenor can
+rank on that effect alone. So we also score against the **excess premium**, $y$ minus the fair-pricing value, which removes it.
 """)
 
 code(r"""
@@ -117,7 +120,12 @@ FEATURES = ["log_days", "atm_iv", "log_iv_rv21", "rv5_over_rv21", "ret5", "ret21
             "term_slope", "skew30", "skew_norm", "pc_oi", "is_ndx"]
 s = s.dropna(subset=FEATURES + ["y"]).reset_index(drop=True)
 s["month"] = pd.to_datetime(s["date"]).dt.to_period("M")
-s["n_days"] = [np.busday_count(a, b) for a, b in zip(s["date"], s["expiry"])]
+# trading days to expiry = number of daily returns in the realized window (position difference in each index's trading calendar,
+# so exchange holidays are not counted)
+CAL = {r: {d: i for i, d in enumerate(sorted(daily.loc[daily.root == r, "date"]))} for r in ROOTS}
+s["n_days"] = [CAL[r][e] - CAL[r][d] for r, d, e in zip(s["root"], s["date"], s["expiry"])]
+s["null_y"] = 0.5 * (special.digamma(s["n_days"] / 2) + np.log(2 / s["n_days"]))   # E[y] under fair pricing, see F2
+s["excess"] = s["y"] - s["null_y"]
 print(f"{len(s):,} samples; y mean {s['y'].mean():+.3f}, median {s['y'].median():+.3f}, sd {s['y'].std():.3f}")
 """)
 
@@ -150,22 +158,31 @@ for m in sorted(s["month"].unique()):
             make, cols = spec
             PRED[k][te] = make().fit(s.loc[tr, cols], ytr).predict(s.loc[te, cols])
 
-def xsec_rho(pred):
-    g = s.assign(p=pred).groupby(["root", "date"])
-    r = g.apply(lambda d: stats.spearmanr(d["p"], d["y"])[0] if d["p"].nunique() > 1 and len(d) >= 5 else np.nan).dropna()
-    if r.empty:
-        return np.nan, (np.nan, np.nan)
-    boots = [r.to_numpy()[rng.integers(0, len(r), len(r))].mean() for _ in range(500)]
-    return r.mean(), tuple(np.percentile(boots, [2.5, 97.5]))
+def xsec_rho(pred, col):
+    # mean over (index, date) of the Spearman correlation between the prediction and `col` across that date's expiries
+    r = []
+    for _, d in s.assign(p=pred).groupby(["root", "date"]):
+        if len(d) >= 5 and d["p"].nunique() > 1:
+            r.append(stats.spearmanr(d["p"], d[col])[0])
+    if not r:
+        return np.nan, np.nan, np.nan
+    r = np.array(r); boots = r[rng.integers(0, len(r), size=(500, len(r)))].mean(1)
+    return r.mean(), *np.percentile(boots, [2.5, 97.5])
 
 y = s["y"].to_numpy(); sst = np.sum((y - y.mean()) ** 2)
+RANK = {"raw y": {}, "excess": {}}
 rows = []
 for k, p in PRED.items():
-    e = p - y; rho, ci = xsec_rho(p)
-    rows.append({"model": k, "MAE": np.mean(np.abs(e)), "out-of-sample R2": 1 - np.sum(e ** 2) / sst,
-                 "cross-sec. rank corr.": rho, "95% CI": "" if np.isnan(rho) else f"[{ci[0]:+.2f}, {ci[1]:+.2f}]"})
+    e = p - y
+    RANK["raw y"][k] = xsec_rho(p, "y"); RANK["excess"][k] = xsec_rho(p, "excess")
+    row = {"model": k, "MAE": np.mean(np.abs(e)), "out-of-sample R2": 1 - np.sum(e ** 2) / sst}
+    for lab, res in RANK.items():
+        rho, lo, hi = res[k]
+        row[f"rank corr. vs {lab}"] = rho
+        row[f"95% CI ({lab})"] = "" if np.isnan(rho) else f"[{lo:+.2f}, {hi:+.2f}]"
+    rows.append(row)
 f1 = pd.DataFrame(rows).set_index("model")
-f1.round(3)
+display(f1.round(3))
 """)
 
 code(r"""
@@ -186,12 +203,15 @@ cols = [MUTED, MUTED, CAT[2], COLOR["SPXW"], COLOR["SPXW"], CAT[6]]
 ax[0].barh(order[::-1], f1["out-of-sample R2"][::-1], color=cols[::-1], height=0.6)
 ax[0].axvline(0, color=INK, lw=0.8); ax[0].set_title("Out-of-sample R² (purged leave-one-month-out)")
 ax[0].set_xlabel("R² (below 0 = worse than the overall mean)")
-ok = f1["cross-sec. rank corr."].notna()
-r = f1[ok]; lo = r["95% CI"].str.extract(r"\[([^,]+),").astype(float)[0]; hi = r["95% CI"].str.extract(r", ([^\]]+)\]").astype(float)[0]
-ax[1].barh(r.index[::-1], r["cross-sec. rank corr."][::-1], xerr=[(r["cross-sec. rank corr."] - lo)[::-1], (hi - r["cross-sec. rank corr."])[::-1]],
-           color=[c for c, o in zip(cols, ok) if o][::-1], height=0.6)
+ranked = [k for k in order if not np.isnan(RANK["raw y"][k][0])][::-1]
+pos = np.arange(len(ranked))
+for off, lab, c, name in [(0.19, "raw y", "#b9b8b3", "vs raw log(RV/IV)"), (-0.19, "excess", COLOR["SPXW"], "vs excess premium")]:
+    rho, lo, hi = np.array([RANK[lab][k] for k in ranked]).T
+    ax[1].barh(pos + off, rho, xerr=[rho - lo, hi - rho], color=c, height=0.36, label=name, error_kw={"ecolor": INK, "lw": 1})
+ax[1].set_yticks(pos, ranked)
 ax[1].axvline(0, color=INK, lw=0.8); ax[1].set_title("Ranking tenors on each date (Spearman, 95% CI)")
-ax[1].set_xlabel("rank correlation, predicted vs realized log(RV/IV)")
+ax[1].set_xlabel("rank correlation of the prediction with the outcome")
+ax[1].legend(fontsize=8, loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=2)
 plt.tight_layout(); fig.savefig(FIG / "f1_premium_regression.png", bbox_inches="tight"); plt.show()
 """)
 
@@ -200,10 +220,12 @@ md(r"""
 - **No model predicts the size of the premium out of sample.** Every model has negative out-of-sample R². The models that use
   market-state features (ridge, Huber, forest) do *worse* than the simple tenor + index line. This confirms, with a better-posed
   target, the negative result of ML 2/3: *when* options are overpriced is not predictable from these features over 8 months.
-- **The ranking across tenors is predictable.** On a given day, the tenor-only model's predicted ordering of expiries agrees with the realized
-  ordering (rank correlation about +0.17, 95% CI clear of zero). Adding market-state features does not improve it.
-- So the stable, usable information is **cross-sectional** (which expiries are richest), not **temporal** (which days are richest).
-  F2 measures that cross-section properly, against the fair-pricing null.
+- **The apparent ranking skill is the fair-pricing effect.** Against raw $y$, the tenor-only model's ordering of expiries has a rank
+  correlation of about +0.17 with the outcome, CI clear of zero. But that model only orders expiries by days to expiry, and the
+  fair-pricing value of $y$ rises with tenor by construction. Scored against the excess premium, the same ordering has a rank
+  correlation of about −0.01, and no model's interval excludes zero. The models do not rank which expiries are richest.
+- So these features predict neither **when** options are rich nor **which expiries** are rich on a given day. Whether the *average*
+  premium differs by tenor is a separate question, measured in F2.
 """)
 
 # ---------------- F2
@@ -216,50 +238,82 @@ exactly right and returns are normal, realized variance over *n* days is $\sigma
 $$E[y \mid \text{fair}] = \tfrac12\,E\!\left[\ln \tfrac{\chi^2_n}{n}\right] = \tfrac12\left[\psi(n/2) + \ln(2/n)\right]$$
 
 which is −0.64 for a 1-day option and about −0.02 at one month. We subtract it and call the rest the **excess premium**.
-Error bars: 95% bootstrap over trade dates.
+Here *n* is the number of daily returns in the option's life (trading days, exchange holidays excluded).
+
+**The null is only approximate.** It assumes constant volatility. When volatility itself varies, realized variance is more dispersed
+than $\chi^2_n$, the log ratio is pulled further below zero, and the excess premium overstates how rich options are. So we also report the
+**variance ratio** $RV_{\text{total}}/(IV^2T)$, whose mean is 1 under fair pricing whatever the distribution of returns. A mean below 1
+means implied variance exceeded realized variance on average.
+
+**Error bars.** Options priced on adjacent dates share almost all of their realized window, so trade dates are not independent. The 95%
+intervals are a **moving-block bootstrap over trade dates**: blocks of consecutive dates are resampled, with block length equal to the
+bucket's median trading days to expiry (capped at 42 days, a quarter of the sample).
 """)
 
 code(r"""
-s["null_y"] = 0.5 * (special.digamma(s["n_days"] / 2) + np.log(2 / s["n_days"]))
-s["excess"] = s["y"] - s["null_y"]
+s["var_ratio"] = s["rv_total_var"] / s["iv_total_var"]
 s["tenor"] = pd.cut(s["days"], [0, 3.5, 8.5, 15.5, 31.5, 61.5, 400], labels=["1-3d", "4-8d", "9-15d", "16-31d", "32-61d", "62d+"])
 
-def date_ci(g, col, B=500):
-    by = g.groupby("date")[col].agg(["sum", "size"])
-    idx = rng.integers(0, len(by), size=(B, len(by)))
-    return np.percentile(by["sum"].to_numpy()[idx].sum(1) / by["size"].to_numpy()[idx].sum(1), [2.5, 97.5])
+def block_ci(g, col, root, B=2000):
+    # 95% CI of the bucket mean from a circular moving-block bootstrap over trade dates.
+    # Dates stay on the trading calendar (from the bucket's first to its last pricing date) so that a block is a run of
+    # consecutive days. Block length = median trading days to expiry, capped at 42 days and at half the bucket's span.
+    pos = g["date"].map(CAL[root]).to_numpy(); pos = pos - pos.min(); n = pos.max() + 1
+    num = np.bincount(pos, g[col].to_numpy(), n); den = np.bincount(pos, minlength=n).astype(float)
+    L = int(np.clip(g["n_days"].median(), 1, min(len(CAL[root]) // 4, n // 2)))
+    starts = rng.integers(0, n, size=(B, int(np.ceil(n / L))))
+    idx = (starts[:, :, None] + np.arange(L)).reshape(B, -1)[:, :n] % n
+    return L, *np.percentile(num[idx].sum(1) / den[idx].sum(1), [2.5, 97.5])
 
 rows = []
 for r in ROOTS:
     for t, g in s[s.root == r].groupby("tenor", observed=True):
-        lo, hi = date_ci(g, "excess")
-        rows.append({"index": NAME[r], "tenor": t, "samples": len(g), "raw log(RV/IV)": g["y"].mean(),
-                     "fair-pricing value": g["null_y"].mean(), "excess premium": g["excess"].mean(), "CI low": lo, "CI high": hi,
-                     "implied above fair by (%)": (np.exp(-g["excess"].mean()) - 1) * 100})
+        L, lo, hi = block_ci(g, "excess", r)
+        _, vlo, vhi = block_ci(g, "var_ratio", r)
+        rows.append({"index": NAME[r], "tenor": t, "samples": len(g), "dates": g["date"].nunique(), "block (days)": L, "raw log(RV/IV)": g["y"].mean(),
+                     "fair-pricing value": g["null_y"].mean(), "sd of y": g["y"].std(),
+                     "sd of y if fair": np.sqrt(special.polygamma(1, g["n_days"] / 2).mean() / 4 + g["null_y"].var()),
+                     "excess premium": g["excess"].mean(), "CI low": lo, "CI high": hi,
+                     "implied above fair by (%)": (np.exp(-g["excess"].mean()) - 1) * 100,
+                     "variance ratio": g["var_ratio"].mean(), "VR low": vlo, "VR high": vhi})
 f2 = pd.DataFrame(rows).set_index(["index", "tenor"])
 f2.reset_index().assign(tenor=lambda d: d["tenor"].astype(str)).to_parquet(DATA / "premium_by_tenor.parquet", index=False)   # for the viewer
-display(f2.round(3))
+display(f2[["samples", "dates", "block (days)", "raw log(RV/IV)", "fair-pricing value", "excess premium", "CI low", "CI high", "implied above fair by (%)"]].round(3))
+display(f2[["sd of y", "sd of y if fair", "variance ratio", "VR low", "VR high"]].round(3))
 
-fig, ax = plt.subplots(figsize=(8.5, 3.8))
+pct = lambda e: (np.exp(-e) - 1) * 100          # log excess -> implied vol above fair, %
+fig, ax = plt.subplots(1, 2, figsize=(12, 3.8))
 for i, r in enumerate(["SPX", "NDX"]):
-    d = f2.loc[r]; x = np.arange(len(d)) + (i - 0.5) * 0.22
-    ax.errorbar(x, -d["excess premium"] * 100, yerr=[(d["CI high"] - d["excess premium"]) * 100, (d["excess premium"] - d["CI low"]) * 100],
-                fmt="o", ms=7, color=COLOR["SPXW" if r == "SPX" else "NDXP"], lw=1.5, capsize=0, label=r)
-ax.axhline(0, color=INK, lw=0.8); ax.set_xticks(range(len(d)), d.index)
-ax.set_ylabel("implied vol above fair (≈ %)"); ax.set_xlabel("days to expiry")
-ax.set_title("Excess volatility premium by tenor, after removing the fair-pricing effect"); ax.legend()
+    d = f2.loc[r]; x = np.arange(len(d)) + (i - 0.5) * 0.22; c = COLOR["SPXW" if r == "SPX" else "NDXP"]
+    m = pct(d["excess premium"])
+    ax[0].errorbar(x, m, yerr=[m - pct(d["CI high"]), pct(d["CI low"]) - m], fmt="o", ms=7, color=c, lw=1.5, capsize=0, label=r)
+    ax[1].errorbar(x, d["variance ratio"], yerr=[d["variance ratio"] - d["VR low"], d["VR high"] - d["variance ratio"]],
+                   fmt="o", ms=7, color=c, lw=1.5, capsize=0, label=r)
+ax[0].axhline(0, color=INK, lw=0.8); ax[1].axhline(1, color=INK, lw=0.8)
+for a in ax:
+    a.set_xticks(range(len(d)), d.index); a.set_xlabel("days to expiry")
+ax[0].set_ylabel("implied vol above fair (%)"); ax[0].set_title("Excess premium vs the constant-vol null (95% block CI)")
+ax[1].set_ylabel("mean realized / implied variance"); ax[1].set_title("Variance ratio, 1 = fair (95% block CI)"); ax[0].legend()
 plt.tight_layout(); fig.savefig(FIG / "f2_excess_premium.png", bbox_inches="tight"); plt.show()
 """)
 
 md(r"""
 **Result.**
-- **1–3-day options are fairly priced:** once the fair-pricing effect is removed, their excess premium is about zero (the CI covers zero).
-- **From 4 days out there is a real premium.** For SPX, implied vol is about 11% above fair at 4–15 days, peaks at about 13–15% for
-  2 weeks to 2 months, and is about 10% beyond 2 months. Every CI from 4 days on excludes zero. NDX has the same pattern at about half
-  the size (about 7%, falling to 3% beyond 2 months).
-- This settles the tenor question that Viz 4 (raw gaps) left open. The raw log gap is *largest* for the shortest options only because
-  of the fair-pricing effect. Net of it, short options are fair and the premium sits in **2-week to 2-month SPX options**.
-- Caveat: one 8-month period; long tenors contain only a few independent outcomes.
+- **1–3-day options are fairly priced:** once the fair-pricing effect is removed, their excess premium is about zero, and the variance
+  ratio is about 1 (both intervals cover the fair value).
+- **SPX has a premium from about two weeks out, and it is only just detectable.** Against the constant-vol null, SPX implied vol is
+  about 10–11% above fair at 4–15 days and 13–14% at 16–61 days. The block-bootstrap intervals cover zero at 4–15 days and exclude it
+  from 16 days out. The variance ratio agrees in direction (realized variance is 79–84% of implied from 16 days out), but its
+  interval excludes 1 only from 32 days out.
+- **NDX shows no detectable premium.** Its log excess is about half of SPX's, every interval covers zero, and its variance ratio is
+  0.93–1.03 from 4 days out, with every interval covering 1.
+- **Part of the log excess is the null, not the market.** The observed spread of $y$ is wider than the constant-vol null allows (at
+  16–31 days, sd 0.24 for SPX and 0.26 for NDX against 0.19), so the null understates the fair-pricing effect. That is why the
+  log excess reads NDX as about 7% rich while its realized variance was 93–103% of implied.
+- The raw log gap in Viz 4 is *largest* for the shortest options only because of the fair-pricing effect. Net of it, short options
+  are fair, and the evidence for a premium is in **SPX options of about one to two months**.
+- Caveat: one 8-month period. With blocks as long as the tenor there are few independent outcomes (about 9 at 16–31 days, 2–3 beyond
+  two months), so the long-tenor intervals are themselves rough.
 """)
 
 # ---------------- F3
@@ -350,8 +404,8 @@ for r in ROOTS:
     d["regime_name"] = d["regime"].map(names)
     REG[r] = d
     print(f"{NAME[r]}: silhouette by k {({kk: round(v, 3) for kk, v in sil.items()})} -> k = {k}")
-    display(d.groupby("regime_name")[["iv30", "skew30", "ret21", "rv30_fwd"]].agg(["mean"]).round(3)
-             .assign(days=d.groupby("regime_name").size()))
+    display(d.groupby("regime_name").agg(days=("iv30", "size"), iv30=("iv30", "mean"), skew30=("skew30", "mean"),
+                                         ret21=("ret21", "mean"), rv30_fwd=("rv30_fwd", "mean")).round(3))
     dd = d.dropna(subset=["rv30_fwd", "iv30"])
     stress = (dd["regime_name"] == "stress (inverted)").astype(float)
     b0, t0 = ols_hac(dd["rv30_fwd"], dd[["iv30"]].to_numpy(), 21)
@@ -376,7 +430,8 @@ plt.tight_layout(); fig.savefig(FIG / "f4_regimes.png", bbox_inches="tight"); pl
 md(r"""
 **Result.**
 - **Two regimes per index.** Silhouette picks *k* = 2: a calm regime with an upward-sloping term structure and a stress regime with an
-  inverted one, higher IV and steeper skew, falling after negative returns. They line up with the sell-offs in Viz 2 and Viz 6.
+  inverted one, higher IV and steeper skew. Stress days follow flat 21-day returns (about zero, against +3–4% before calm days),
+  not losses. They line up with the sell-offs in Viz 2 and Viz 6.
 - **The regime does not add forecasting power beyond IV30.** Once IV30 is in the regression, the stress indicator's Newey–West t-statistic
   is small. The shape information is mostly already in the level (consistent with F3).
 - Caveat: the clusters are fitted on the whole window (the labels use future days' shapes), and there are only ~7 independent 30-day windows.
@@ -511,9 +566,9 @@ md(r"""
 
 | | Finding |
 |---|---|
-| F1 | No model predicts the **size** of the premium over time (all out-of-sample R² < 0). The cross-sectional ranking of tenors on a given day is predictable (ρ ≈ +0.17). |
-| F2 | After removing the fair-pricing effect, **1–3-day options are fairly priced**. From 4 days out SPX implied vol is about 11–15% above fair (peak at 2 weeks–2 months); NDX about half that. |
-| F3 | About 95% of daily surface moves are a **parallel level shift**. Term structure ~3%, skew/curvature <1%. |
+| F1 | No model predicts the **size** of the premium over time (all out-of-sample R² < 0). The models' ranking of tenors on a given day (ρ ≈ +0.17 against raw log(RV/IV)) is the fair-pricing effect: against the excess premium it is about zero. |
+| F2 | After removing the fair-pricing effect, **1–3-day options are fairly priced**. SPX implied vol is about 13–14% above fair at 16–61 days (block-bootstrap CI excludes zero from 16 days out; the variance ratio's excludes 1 from 32 days out). The **NDX premium is not distinguishable from zero**. |
+| F3 | About 95% of daily surface moves are a **level shift**, about 3 times larger at 7 days than at 90 (not a parallel one). Term structure ~3%, skew/curvature <1%. |
 | F4 | Daily surfaces fall into a **calm** and a **stress** regime. The regime does **not** improve on IV30 as a forecast of next-month realized vol. |
 | F5 | **SSVI** gives an arbitrage-free surface at a cost of about 0.5 vol points. It does not beat linear interpolation of SVI on held-out expiries. |
 
